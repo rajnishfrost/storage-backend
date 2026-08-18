@@ -8,6 +8,7 @@ const UserDetails = require('../models/UserDetails');
 const fs = require('fs-extra');
 const path = require('path');
 const validateExternalToken = require('../middleware/validateExternalToken');
+const { streamFileWithRange } = require('../utils/streamFile');
 const { hasModule } = require('../middleware/auth');
 
 const Role = require('../models/Role');
@@ -414,30 +415,7 @@ router.get('/view/:shareId', async (req, res) => {
       return res.status(400).json({ error: 'Cannot view folders' });
     }
 
-    const exists = await fs.pathExists(filePath);
-    if (!exists) return res.status(404).json({ error: 'File not found on disk' });
-
-    res.setHeader('Content-Type', mimeType);
-    res.setHeader('Content-Length', fileSize);
-
-    // Range requests for videos
-    if (mimeType.startsWith('video/')) {
-      const range = req.headers.range;
-      if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-        const chunksize = (end - start) + 1;
-        res.status(206);
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
-        res.setHeader('Content-Length', chunksize);
-        fs.createReadStream(filePath, { start, end }).pipe(res);
-      } else {
-        fs.createReadStream(filePath).pipe(res);
-      }
-    } else {
-      fs.createReadStream(filePath).pipe(res);
-    }
+    await streamFileWithRange(req, res, filePath, mimeType);
   } catch (error) {
     console.error('Share view error:', error);
     res.status(500).json({ error: 'Server error' });

@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const { streamFileWithRange } = require('../utils/streamFile');
 const path = require('path');
 const fs = require('fs-extra');
 const Share = require('../models/Share');
@@ -157,32 +158,7 @@ router.get('/:token/view', async (req, res) => {
       fileType = file.fileType;
     }
 
-    res.setHeader('Content-Type', mimeType);
-    res.setHeader('Content-Length', fileSize);
-
-    // Support range requests for videos
-    if (fileType === 'video') {
-      const range = req.headers.range;
-      if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-        const chunksize = (end - start) + 1;
-
-        res.status(206);
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
-        res.setHeader('Content-Length', chunksize);
-
-        const stream = fs.createReadStream(filePath, { start, end });
-        stream.pipe(res);
-      } else {
-        const stream = fs.createReadStream(filePath);
-        stream.pipe(res);
-      }
-    } else {
-      const stream = fs.createReadStream(filePath);
-      stream.pipe(res);
-    }
+    await streamFileWithRange(req, res, filePath, mimeType);
   } catch (error) {
     console.error('Public view error:', error);
     res.status(500).json({ error: 'Server error' });

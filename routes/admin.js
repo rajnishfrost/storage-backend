@@ -6,6 +6,7 @@ const UserDetails = require('../models/UserDetails');
 const File = require('../models/File');
 const Folder = require('../models/Folder');
 const validateExternalToken = require('../middleware/validateExternalToken');
+const { streamFileWithRange } = require('../utils/streamFile');
 const { requireAdmin, hasModule } = require('../middleware/auth');
 
 // Get storage paths with disk space info
@@ -409,31 +410,7 @@ router.get('/view-file/:fileId', validateExternalToken, hasModule('user-manageme
       return res.status(404).json({ error: 'File not found' });
     }
 
-    if (!fs.existsSync(file.path)) {
-      return res.status(404).json({ error: 'File not found on disk' });
-    }
-
-    res.setHeader('Content-Type', file.mimeType);
-
-    if (file.fileType === 'video') {
-      const range = req.headers.range;
-      if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : file.size - 1;
-        const chunksize = (end - start) + 1;
-        res.status(206);
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${file.size}`);
-        res.setHeader('Content-Length', chunksize);
-        fs.createReadStream(file.path, { start, end }).pipe(res);
-      } else {
-        res.setHeader('Content-Length', file.size);
-        fs.createReadStream(file.path).pipe(res);
-      }
-    } else {
-      res.setHeader('Content-Length', file.size);
-      fs.createReadStream(file.path).pipe(res);
-    }
+    await streamFileWithRange(req, res, file.path, file.mimeType);
   } catch (error) {
     console.error('Admin view file error:', error);
     res.status(500).json({ error: 'Server error' });

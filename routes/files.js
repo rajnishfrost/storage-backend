@@ -9,7 +9,8 @@ const UserDetails = require('../models/UserDetails');
 const validateExternalToken = require('../middleware/validateExternalToken');
 const { extractMetadata } = require('../utils/metadataExtractor');
 const { getUserRootPath, getUploadStagingPath } = require('../utils/storagePaths');
-const { getOrCreateThumbnail, removeThumbnail } = require('../utils/thumbnails');
+const { getOrCreateDerivative, removeThumbnail } = require('../utils/thumbnails');
+const { streamFileWithRange } = require('../utils/streamFile');
 const mime = require('mime-types');
 
 /**
@@ -361,7 +362,7 @@ router.get('/thumbnail/:fileId', validateExternalToken, async (req, res) => {
       return res.status(404).json({ error: 'File not found' });
     }
 
-    const thumbPath = await getOrCreateThumbnail(file);
+    const thumbPath = await getOrCreateDerivative(file, 'thumb');
 
     // No preview for this type (or the source could not be decoded) - the
     // client falls back to a file-type icon.
@@ -376,6 +377,37 @@ router.get('/thumbnail/:fileId', validateExternalToken, async (req, res) => {
     res.sendFile(path.resolve(thumbPath));
   } catch (error) {
     console.error('Thumbnail error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Preview - a reduced-quality copy for the full-screen viewer.
+//
+// Opening a photo used to hand over the original, which for this library means
+// 17MB phone shots and 4MB HEICs. A 1920px JPEG looks the same on screen and
+// arrives immediately. Downloads never come through here - /download always
+// serves the untouched file, whatever its type.
+router.get('/preview/:fileId', validateExternalToken, async (req, res) => {
+  try {
+    const file = await findAccessibleFile(req.params.fileId, req.user);
+
+    if (!file) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+
+    const previewPath = await getOrCreateDerivative(file, 'preview');
+
+    // Nothing to downscale (video, pdf, ...) - the client falls back to /view.
+    if (!previewPath) {
+      return res.status(404).json({ error: 'No preview available' });
+    }
+
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+
+    res.sendFile(path.resolve(previewPath));
+  } catch (error) {
+    console.error('Preview error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
@@ -419,68 +451,19 @@ router.get('/download/:fileId', validateExternalToken, async (req, res) => {
   }
 });
 
-// View file (stream for videos, images, pdfs)
+// View file - streams the file itself.
+//
+// Videos are served with byte ranges so the player pulls only the part being
+// watched instead of the whole clip. Some of these are 2GB.
 router.get('/view/:fileId', validateExternalToken, async (req, res) => {
   try {
-    const { fileId } = req.params;
-
-    // Check ownership first, then share access
-    let file = await File.findOne({ _id: fileId, owner: req.user._id });
-
-    if (!file) {
-      file = await File.findById(fileId);
-      if (file) {
-        const share = await Share.findOne({
-          itemId: fileId, itemType: 'file', isActive: true,
-          $or: [
-            { 'sharedWith.email': req.user.email },
-            { 'sharedWith.userId': req.user._id }
-          ]
-        });
-        if (!share) file = null;
-      }
-    }
+    const file = await findAccessibleFile(req.params.fileId, req.user);
 
     if (!file) {
       return res.status(404).json({ error: 'File not found' });
     }
 
-    // Check if file exists
-    const exists = await fs.pathExists(file.path);
-    if (!exists) {
-      return res.status(404).json({ error: 'File not found on disk' });
-    }
-
-    // Set appropriate headers
-    res.setHeader('Content-Type', file.mimeType);
-    res.setHeader('Content-Length', file.size);
-
-    // For videos, support range requests
-    if (file.fileType === 'video') {
-      const range = req.headers.range;
-
-      if (range) {
-        const parts = range.replace(/bytes=/, '').split('-');
-        const start = parseInt(parts[0], 10);
-        const end = parts[1] ? parseInt(parts[1], 10) : file.size - 1;
-        const chunksize = (end - start) + 1;
-
-        res.status(206);
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${file.size}`);
-        res.setHeader('Content-Length', chunksize);
-
-        const stream = fs.createReadStream(file.path, { start, end });
-        stream.pipe(res);
-      } else {
-        res.setHeader('Content-Length', file.size);
-        const stream = fs.createReadStream(file.path);
-        stream.pipe(res);
-      }
-    } else {
-      // For other files, just stream
-      const stream = fs.createReadStream(file.path);
-      stream.pipe(res);
-    }
+    await streamFileWithRange(req, res, file.path, file.mimeType);
   } catch (error) {
     console.error('View file error:', error);
     res.status(500).json({ error: 'Server error' });

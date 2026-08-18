@@ -4,10 +4,16 @@ const { execFile } = require('child_process');
 const sharp = require('sharp');
 const ffmpegPath = require('ffmpeg-static');
 
-// Small enough that a grid of them costs less than one original photo,
-// large enough to stay sharp on a retina tile.
+// Two derived sizes, both far cheaper than handing over the original.
+//
+//   thumb   - grid tile. A wall of these must cost less than one photo.
+//   preview - full-screen viewer. Big enough to look right on a laptop,
+//             small enough that opening a photo is instant. Downloads are
+//             never served from here; those always get the untouched file.
 const THUMB_SIZE = 400;
 const THUMB_QUALITY = 60;
+const PREVIEW_SIZE = 1920;
+const PREVIEW_QUALITY = 78;
 
 // Give up on a stubborn video rather than hold the request open forever
 const FFMPEG_TIMEOUT_MS = 15000;
@@ -21,6 +27,12 @@ const getCacheRoot = () => process.env.THUMBNAIL_PATH || './.thumbnails';
 const getThumbnailPath = (fileId) => {
   const id = String(fileId);
   return path.join(getCacheRoot(), id.slice(0, 2), `${id}.jpg`);
+};
+
+// Kept under a name that cannot collide with a two-hex-character shard.
+const getPreviewPath = (fileId) => {
+  const id = String(fileId);
+  return path.join(getCacheRoot(), '_preview', id.slice(0, 2), `${id}.jpg`);
 };
 
 /**
@@ -62,39 +74,47 @@ const decodeImage = (sourcePath) => runFfmpeg(['-i', sourcePath]);
 /**
  * Resize whatever sharp is given down to a cached thumbnail.
  */
-async function writeThumbnail(input, thumbPath) {
-  await fs.ensureDir(path.dirname(thumbPath));
+async function writeDerivative(input, outPath, size, quality) {
+  await fs.ensureDir(path.dirname(outPath));
 
   // Write to a temp name first so a killed process can never leave a
   // half-written file behind that later reads treat as a valid cache hit.
-  const tempPath = `${thumbPath}.${process.pid}.tmp`;
+  const tempPath = `${outPath}.${process.pid}.tmp`;
 
   await sharp(input, { failOn: 'none' })
     .rotate() // honour EXIF orientation, else phone photos come out sideways
-    .resize(THUMB_SIZE, THUMB_SIZE, { fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality: THUMB_QUALITY, progressive: true })
+    .resize(size, size, { fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality, progressive: true })
     .toFile(tempPath);
 
-  await fs.move(tempPath, thumbPath, { overwrite: true });
+  await fs.move(tempPath, outPath, { overwrite: true });
 }
 
 /**
- * Build (and cache) a small JPEG preview for a file.
+ * Build (and cache) a derived JPEG for a file.
  *
- * Returns the thumbnail path, or null when the type has no visual preview or
- * the source could not be decoded - the caller falls back to an icon.
+ * `variant` is 'thumb' (grid tile) or 'preview' (full-screen viewer).
+ * Returns the cached path, or null when the type has no visual preview or the
+ * source could not be decoded - the caller falls back to an icon.
  */
-async function generateThumbnail(file) {
-  const thumbPath = getThumbnailPath(file._id);
+async function generateDerivative(file, variant) {
+  const isPreview = variant === 'preview';
+  const outPath = isPreview ? getPreviewPath(file._id) : getThumbnailPath(file._id);
+  const size = isPreview ? PREVIEW_SIZE : THUMB_SIZE;
+  const quality = isPreview ? PREVIEW_QUALITY : THUMB_QUALITY;
 
-  if (await fs.pathExists(thumbPath)) return thumbPath;
+  if (await fs.pathExists(outPath)) return outPath;
   if (!(await fs.pathExists(file.path))) return null;
 
   if (file.fileType === 'video') {
+    // Only the grid still needs a video frame. Playback streams the file
+    // itself, so there is no full-screen still to build.
+    if (isPreview) return null;
+
     try {
       const frame = await extractVideoFrame(file.path);
-      await writeThumbnail(frame, thumbPath);
-      return thumbPath;
+      await writeDerivative(frame, outPath, size, quality);
+      return outPath;
     } catch (error) {
       console.error(`Video thumbnail failed for ${file._id}:`, error.message);
       return null;
@@ -104,18 +124,18 @@ async function generateThumbnail(file) {
   if (file.fileType !== 'image') return null;
 
   try {
-    await writeThumbnail(file.path, thumbPath);
-    return thumbPath;
+    await writeDerivative(file.path, outPath, size, quality);
+    return outPath;
   } catch (sharpError) {
     // sharp could not decode it (HEIC, and other formats its libvips build
     // only half-supports). ffmpeg handles those, so try again through it.
     try {
       const decoded = await decodeImage(file.path);
-      await writeThumbnail(decoded, thumbPath);
-      return thumbPath;
+      await writeDerivative(decoded, outPath, size, quality);
+      return outPath;
     } catch (ffmpegError) {
       console.error(
-        `Image thumbnail failed for ${file._id}: sharp="${sharpError.message}" ffmpeg="${ffmpegError.message}"`
+        `Image ${variant} failed for ${file._id}: sharp="${sharpError.message}" ffmpeg="${ffmpegError.message}"`
       );
       return null;
     }
@@ -152,27 +172,37 @@ const withLimit = (task) =>
  */
 const inFlight = new Map();
 
-function getOrCreateThumbnail(file) {
-  const key = String(file._id);
+function getOrCreateDerivative(file, variant = 'thumb') {
+  const key = `${variant}:${file._id}`;
 
   if (inFlight.has(key)) return inFlight.get(key);
 
-  const work = withLimit(() => generateThumbnail(file)).finally(() => inFlight.delete(key));
+  const work = withLimit(() => generateDerivative(file, variant)).finally(() => inFlight.delete(key));
   inFlight.set(key, work);
 
   return work;
 }
 
+const getOrCreateThumbnail = (file) => getOrCreateDerivative(file, 'thumb');
+
 /**
  * Drop a cached thumbnail, e.g. when its file is deleted.
  */
-const removeThumbnail = (fileId) => fs.remove(getThumbnailPath(fileId)).catch(() => {});
+const removeThumbnail = (fileId) =>
+  Promise.all([
+    fs.remove(getThumbnailPath(fileId)).catch(() => {}),
+    fs.remove(getPreviewPath(fileId)).catch(() => {})
+  ]);
 
 module.exports = {
   getThumbnailPath,
+  getPreviewPath,
   MAX_CONCURRENT,
   getOrCreateThumbnail,
+  getOrCreateDerivative,
   removeThumbnail,
   THUMB_SIZE,
-  THUMB_QUALITY
+  THUMB_QUALITY,
+  PREVIEW_SIZE,
+  PREVIEW_QUALITY
 };
