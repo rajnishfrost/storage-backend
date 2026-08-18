@@ -24,37 +24,58 @@ const getThumbnailPath = (fileId) => {
 };
 
 /**
- * First frame of a video, as a JPEG buffer.
+ * Decode one frame with ffmpeg and hand it back as a JPEG buffer.
+ */
+function runFfmpeg(extraArgs) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      ffmpegPath,
+      [...extraArgs, '-frames:v', '1', '-an', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
+      { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' },
+      (error, stdout) => {
+        if (error) return reject(error);
+        if (!stdout || stdout.length === 0) return reject(new Error('ffmpeg produced no frame'));
+        resolve(stdout);
+      }
+    );
+  });
+}
+
+/**
+ * First frame of a video.
  *
  * Seeks to 1s first because plenty of videos open on a black or blank frame;
  * falls back to the very first frame for clips shorter than that.
  */
-function extractVideoFrame(sourcePath) {
-  const run = (seekSeconds) =>
-    new Promise((resolve, reject) => {
-      const args = [
-        '-ss', String(seekSeconds),
-        '-i', sourcePath,
-        '-frames:v', '1',
-        '-an',
-        '-f', 'image2',
-        '-vcodec', 'mjpeg',
-        'pipe:1'
-      ];
+const extractVideoFrame = (sourcePath) =>
+  runFfmpeg(['-ss', '1', '-i', sourcePath]).catch(() => runFfmpeg(['-ss', '0', '-i', sourcePath]));
 
-      execFile(
-        ffmpegPath,
-        args,
-        { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024, encoding: 'buffer' },
-        (error, stdout) => {
-          if (error) return reject(error);
-          if (!stdout || stdout.length === 0) return reject(new Error('ffmpeg produced no frame'));
-          resolve(stdout);
-        }
-      );
-    });
+/**
+ * Decode a still image with ffmpeg.
+ *
+ * Needed because sharp cannot decode every format it claims to accept - the
+ * bundled libvips fails on iPhone .HEIC with "bad seek", and those are a third
+ * of a typical phone library.
+ */
+const decodeImage = (sourcePath) => runFfmpeg(['-i', sourcePath]);
 
-  return run(1).catch(() => run(0));
+/**
+ * Resize whatever sharp is given down to a cached thumbnail.
+ */
+async function writeThumbnail(input, thumbPath) {
+  await fs.ensureDir(path.dirname(thumbPath));
+
+  // Write to a temp name first so a killed process can never leave a
+  // half-written file behind that later reads treat as a valid cache hit.
+  const tempPath = `${thumbPath}.${process.pid}.tmp`;
+
+  await sharp(input, { failOn: 'none' })
+    .rotate() // honour EXIF orientation, else phone photos come out sideways
+    .resize(THUMB_SIZE, THUMB_SIZE, { fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: THUMB_QUALITY, progressive: true })
+    .toFile(tempPath);
+
+  await fs.move(tempPath, thumbPath, { overwrite: true });
 }
 
 /**
@@ -69,42 +90,61 @@ async function generateThumbnail(file) {
   if (await fs.pathExists(thumbPath)) return thumbPath;
   if (!(await fs.pathExists(file.path))) return null;
 
-  let input;
-
-  if (file.fileType === 'image') {
-    input = file.path;
-  } else if (file.fileType === 'video') {
+  if (file.fileType === 'video') {
     try {
-      input = await extractVideoFrame(file.path);
+      const frame = await extractVideoFrame(file.path);
+      await writeThumbnail(frame, thumbPath);
+      return thumbPath;
     } catch (error) {
       console.error(`Video thumbnail failed for ${file._id}:`, error.message);
       return null;
     }
-  } else {
-    return null;
   }
+
+  if (file.fileType !== 'image') return null;
 
   try {
-    await fs.ensureDir(path.dirname(thumbPath));
-
-    // Write to a temp name first so a killed process can never leave a
-    // half-written file behind that later reads treat as a valid cache hit.
-    const tempPath = `${thumbPath}.${process.pid}.tmp`;
-
-    await sharp(input, { failOn: 'none' })
-      .rotate() // honour EXIF orientation, else phone photos come out sideways
-      .resize(THUMB_SIZE, THUMB_SIZE, { fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality: THUMB_QUALITY, progressive: true })
-      .toFile(tempPath);
-
-    await fs.move(tempPath, thumbPath, { overwrite: true });
-
+    await writeThumbnail(file.path, thumbPath);
     return thumbPath;
-  } catch (error) {
-    console.error(`Thumbnail failed for ${file._id}:`, error.message);
-    return null;
+  } catch (sharpError) {
+    // sharp could not decode it (HEIC, and other formats its libvips build
+    // only half-supports). ffmpeg handles those, so try again through it.
+    try {
+      const decoded = await decodeImage(file.path);
+      await writeThumbnail(decoded, thumbPath);
+      return thumbPath;
+    } catch (ffmpegError) {
+      console.error(
+        `Image thumbnail failed for ${file._id}: sharp="${sharpError.message}" ffmpeg="${ffmpegError.message}"`
+      );
+      return null;
+    }
   }
 }
+
+// Cap on simultaneous generations. Scrolling a folder of a thousand clips
+// fires a request per tile, and one ffmpeg per tile would bury the machine.
+// Everything past the cap waits its turn rather than piling up.
+const MAX_CONCURRENT = Math.max(2, Math.min(4, require('os').cpus().length - 2));
+
+let active = 0;
+const queue = [];
+
+const runNext = () => {
+  if (active >= MAX_CONCURRENT || queue.length === 0) return;
+  active++;
+  const { task, resolve } = queue.shift();
+  resolve(task().finally(() => {
+    active--;
+    runNext();
+  }));
+};
+
+const withLimit = (task) =>
+  new Promise((resolve) => {
+    queue.push({ task, resolve });
+    runNext();
+  });
 
 /**
  * In-flight de-duplication: a grid of 50 tiles renders at once, and without
@@ -117,7 +157,7 @@ function getOrCreateThumbnail(file) {
 
   if (inFlight.has(key)) return inFlight.get(key);
 
-  const work = generateThumbnail(file).finally(() => inFlight.delete(key));
+  const work = withLimit(() => generateThumbnail(file)).finally(() => inFlight.delete(key));
   inFlight.set(key, work);
 
   return work;
@@ -130,6 +170,7 @@ const removeThumbnail = (fileId) => fs.remove(getThumbnailPath(fileId)).catch(()
 
 module.exports = {
   getThumbnailPath,
+  MAX_CONCURRENT,
   getOrCreateThumbnail,
   removeThumbnail,
   THUMB_SIZE,
