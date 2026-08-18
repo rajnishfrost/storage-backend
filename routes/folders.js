@@ -7,6 +7,7 @@ const File = require('../models/File');
 const UserDetails = require('../models/UserDetails');
 const Share = require('../models/Share');
 const validateExternalToken = require('../middleware/validateExternalToken');
+const { getUserRootPath } = require('../utils/storagePaths');
 
 // Get all folders for current user (all folders regardless of parent)
 router.get('/all', validateExternalToken, async (req, res) => {
@@ -68,7 +69,7 @@ router.post('/', validateExternalToken, async (req, res) => {
     }
 
     // Create folder path
-    let folderPath = path.join(userDetails.storagePath, req.user._id.toString());
+    let folderPath = getUserRootPath(userDetails, req.user._id);
 
     if (parent) {
       const parentFolder = await Folder.findOne({ _id: parent, owner: req.user._id });
@@ -253,7 +254,7 @@ router.put('/bulk-move', validateExternalToken, async (req, res) => {
     }
 
     // Get target folder path if provided
-    let targetPath = path.join(userDetails.storagePath, req.user._id.toString());
+    let targetPath = getUserRootPath(userDetails, req.user._id);
     if (targetFolderId) {
       const targetFolder = await Folder.findOne({ _id: targetFolderId, owner: req.user._id });
       if (!targetFolder) {
@@ -311,7 +312,7 @@ router.post('/bulk-copy', validateExternalToken, async (req, res) => {
     }
 
     // Get target folder path if provided
-    let targetPath = path.join(userDetails.storagePath, req.user._id.toString());
+    let targetPath = getUserRootPath(userDetails, req.user._id);
     if (targetFolderId) {
       const targetFolder = await Folder.findOne({ _id: targetFolderId, owner: req.user._id });
       if (!targetFolder) {

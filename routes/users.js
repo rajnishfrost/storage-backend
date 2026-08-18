@@ -6,6 +6,52 @@ const File = require('../models/File');
 const Role = require('../models/Role');
 const validateExternalToken = require('../middleware/validateExternalToken');
 const { isAdmin, hasModule } = require('../middleware/auth');
+const { isSharedDefaultPath, getUserRootPath } = require('../utils/storagePaths');
+const { scanUserStorage, describeScan } = require('../utils/storageScanner');
+
+/**
+ * Validate a storage path an admin wants to hand to a user.
+ *
+ * Returns { error } on failure, otherwise { dedicated } telling the caller
+ * whether this path becomes the user's own root. A directory shared with other
+ * users (the server-wide default) can never be a root, and a dedicated
+ * directory must not already belong to somebody else - two users sharing a root
+ * would see each other's files.
+ */
+async function validateStoragePath(storagePath, { excludeUserId = null } = {}) {
+  const fs = require('fs-extra');
+
+  const exists = await fs.pathExists(storagePath);
+  if (!exists) {
+    return {
+      error: `Storage path does not exist: ${storagePath}. Please create the directory first or ensure you have the correct path.`
+    };
+  }
+
+  try {
+    await fs.access(storagePath, fs.constants.W_OK);
+  } catch {
+    return {
+      error: `Cannot write to storage path: ${storagePath}. Please check directory permissions.`
+    };
+  }
+
+  const dedicated = !isSharedDefaultPath(storagePath);
+
+  if (dedicated) {
+    const query = { storagePath, useDedicatedPath: true };
+    if (excludeUserId) query._id = { $ne: excludeUserId };
+
+    const clash = await UserDetails.findOne(query);
+    if (clash) {
+      return {
+        error: `This path is already assigned to ${clash.email || clash.name || 'another user'}. Pick a different directory so the two users do not share the same files.`
+      };
+    }
+  }
+
+  return { dedicated };
+}
 
 // Get all users (admin only)
 router.get('/', validateExternalToken, hasModule('user-management'), async (req, res) => {
@@ -72,35 +118,33 @@ router.post('/', validateExternalToken, hasModule('user-management'), async (req
 
     // Validate custom storage path if provided
     const finalStoragePath = storagePath || process.env.UPLOAD_PATH || './uploads';
+    let useDedicatedPath = false;
+
     if (storagePath && storagePath.trim() !== '') {
-      const fs = require('fs-extra');
-
-      try {
-        const exists = await fs.pathExists(storagePath);
-        if (!exists) {
-          return res.status(400).json({
-            error: `Storage path does not exist: ${storagePath}. Please create the directory first or ensure you have the correct path.`
-          });
-        }
-
-        await fs.access(storagePath, fs.constants.W_OK);
-      } catch (accessError) {
-        return res.status(400).json({
-          error: `Cannot write to storage path: ${storagePath}. Please check directory permissions.`
-        });
+      const check = await validateStoragePath(storagePath.trim());
+      if (check.error) {
+        return res.status(400).json({ error: check.error });
       }
+      useDedicatedPath = check.dedicated;
     }
 
-    // 1. Create user in external API
+    // 1. Create user in external API.
+    // An admin picked this password, so the account is created already verified
+    // - the user must not be asked to confirm an email they never received.
     let externalResponse;
     try {
-      externalResponse = await axios.post(`${EXTERNAL_AUTH_API}/api/auth/signup`, {
-        name,
-        email,
-        password,
-        signup_platform: 'storage',
-        signup_way: 'email'
-      });
+      externalResponse = await axios.post(
+        `${EXTERNAL_AUTH_API}/api/auth/signup`,
+        {
+          name,
+          email,
+          password,
+          signup_platform: 'storage',
+          signup_way: 'email',
+          isEmailVerified: true
+        },
+        { headers: { 'x-internal-key': process.env.INTERNAL_API_KEY || '' } }
+      );
     } catch (error) {
       const errorMessage = error.response?.data?.message || error.response?.data?.error || 'Signup failed';
       return res.status(error.response?.status || 400).json({ error: errorMessage });
@@ -118,11 +162,21 @@ router.post('/', validateExternalToken, hasModule('user-management'), async (req
       storageQuota: storageQuota || 5,
       usedStorage: 0,
       storagePath: finalStoragePath,
+      useDedicatedPath,
       isActive: true,
       createdBy: req.user._id
     });
 
     await userDetails.populate('role');
+
+    // 3. Index whatever the admin already had sitting in that directory, so it
+    // shows up for the user straight away instead of looking like an empty account.
+    let scan = null;
+    try {
+      scan = await scanUserStorage(userDetails);
+    } catch (scanError) {
+      console.error('Initial storage scan failed:', scanError);
+    }
 
     res.status(201).json({
       id: userDetails._id,
@@ -130,7 +184,9 @@ router.post('/', validateExternalToken, hasModule('user-management'), async (req
       role: userDetails.role,
       storageQuota: userDetails.storageQuota,
       storagePath: userDetails.storagePath,
-      isActive: userDetails.isActive
+      useDedicatedPath: userDetails.useDedicatedPath,
+      isActive: userDetails.isActive,
+      scan: scan ? { ...scan, summary: describeScan(scan) } : null
     });
   } catch (error) {
     console.error('Create user error:', error);
@@ -174,23 +230,14 @@ router.put('/:userId', validateExternalToken, hasModule('user-management'), asyn
     }
 
     // Validate custom storage path if being updated
+    const previousRoot = getUserRootPath(userDetails, userDetails.externalUserId);
+
     if (storagePath !== undefined && storagePath.trim() !== '') {
-      const fs = require('fs-extra');
-
-      try {
-        const exists = await fs.pathExists(storagePath);
-        if (!exists) {
-          return res.status(400).json({
-            error: `Storage path does not exist: ${storagePath}. Please create the directory first or ensure you have the correct path.`
-          });
-        }
-
-        await fs.access(storagePath, fs.constants.W_OK);
-      } catch (accessError) {
-        return res.status(400).json({
-          error: `Cannot write to storage path: ${storagePath}. Please check directory permissions.`
-        });
+      const check = await validateStoragePath(storagePath.trim(), { excludeUserId: userDetails._id });
+      if (check.error) {
+        return res.status(400).json({ error: check.error });
       }
+      userDetails.useDedicatedPath = check.dedicated;
     }
 
     // Update fields (password changes must be done via external API)
@@ -201,6 +248,18 @@ router.put('/:userId', validateExternalToken, hasModule('user-management'), asyn
     await userDetails.save();
     await userDetails.populate('role');
 
+    // Pointed at a different directory? Index what is already in there.
+    let scan = null;
+    const newRoot = getUserRootPath(userDetails, userDetails.externalUserId);
+
+    if (newRoot !== previousRoot) {
+      try {
+        scan = await scanUserStorage(userDetails);
+      } catch (scanError) {
+        console.error('Storage scan after path change failed:', scanError);
+      }
+    }
+
     res.json({
       id: userDetails._id,
       externalUserId: userDetails.externalUserId,
@@ -208,12 +267,36 @@ router.put('/:userId', validateExternalToken, hasModule('user-management'), asyn
       roleName: userDetails.roleName,
       storageQuota: userDetails.storageQuota,
       storagePath: userDetails.storagePath,
+      useDedicatedPath: userDetails.useDedicatedPath,
       isActive: userDetails.isActive,
-      usedStorage: userDetails.usedStorage
+      usedStorage: userDetails.usedStorage,
+      scan: scan ? { ...scan, summary: describeScan(scan) } : null
     });
   } catch (error) {
     console.error('Update user error:', error);
     res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Re-scan a user's storage path (admin only)
+// Walks the directory on disk and indexes anything MongoDB does not know about
+// yet. Safe to run repeatedly - already-indexed entries are skipped.
+router.post('/:userId/scan', validateExternalToken, hasModule('user-management'), async (req, res) => {
+  try {
+    const { userId } = req.params;
+
+    const userDetails = await UserDetails.findById(userId);
+
+    if (!userDetails) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    const scan = await scanUserStorage(userDetails);
+
+    res.json({ ...scan, summary: describeScan(scan) });
+  } catch (error) {
+    console.error('Scan user storage error:', error);
+    res.status(500).json({ error: 'Server error while scanning storage' });
   }
 });
 

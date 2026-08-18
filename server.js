@@ -138,13 +138,17 @@ const initializeApp = async () => {
         let externalUserId;
 
         try {
-          const signupResponse = await axios.post(`${EXTERNAL_AUTH_API}/api/auth/signup`, {
-            name: 'Super Admin',
-            email: superAdminEmail,
-            password: superAdminPassword,
-            signup_platform: 'storage',
-            signup_way: 'seeded'
-          });
+          const signupResponse = await axios.post(
+            `${EXTERNAL_AUTH_API}/api/auth/signup`,
+            {
+              name: 'Super Admin',
+              email: superAdminEmail,
+              password: superAdminPassword,
+              signup_platform: 'storage',
+              signup_way: 'seeded'
+            },
+            { headers: { 'x-internal-key': process.env.INTERNAL_API_KEY || '' } }
+          );
           externalUserId = signupResponse.data._id;
         } catch (signupError) {
           // User already exists in external API - login to get their ID

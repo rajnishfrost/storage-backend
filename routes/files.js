@@ -8,37 +8,39 @@ const Folder = require('../models/Folder');
 const UserDetails = require('../models/UserDetails');
 const validateExternalToken = require('../middleware/validateExternalToken');
 const { extractMetadata } = require('../utils/metadataExtractor');
+const { getUserRootPath, getUploadStagingPath } = require('../utils/storagePaths');
 const Share = require('../models/Share');
 
-// Configure multer for file uploads
+// Configure multer for file uploads.
+//
+// Files land in a staging directory first and are moved into their final
+// folder by the route handler. Multipart fields are only guaranteed to be
+// parsed once the whole body has been read, so the destination cannot depend
+// on `folderId` / `relativePaths` - reading them here is a race. Staging inside
+// the user's own root keeps the later move a rename, not a cross-device copy.
 const storage = multer.diskStorage({
   destination: async (req, file, cb) => {
     try {
-      // Get user details for storage path
       const userDetails = await UserDetails.findOne({ externalUserId: req.user._id });
 
       if (!userDetails) {
         return cb(new Error('User details not found'));
       }
 
-      let uploadPath = path.join(userDetails.storagePath, req.user._id.toString());
+      const stagingPath = getUploadStagingPath(userDetails, req.user._id);
+      await fs.ensureDir(stagingPath);
 
-      if (req.body.folderId) {
-        const folder = await Folder.findOne({ _id: req.body.folderId, owner: req.user._id });
-        if (folder) {
-          uploadPath = folder.path;
-        }
-      }
+      req.userDetails = userDetails;
+      req.stagingPath = stagingPath;
 
-      await fs.ensureDir(uploadPath);
-      cb(null, uploadPath);
+      cb(null, stagingPath);
     } catch (error) {
       cb(error);
     }
   },
   filename: (req, file, cb) => {
     const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, uniqueSuffix + '-' + file.originalname);
+    cb(null, uniqueSuffix + '-' + path.basename(file.originalname));
   }
 });
 
@@ -98,6 +100,9 @@ router.get('/', validateExternalToken, async (req, res) => {
 });
 
 // Error handler middleware for multer
+// Must answer with JSON for EVERY error: anything falling through to Express'
+// default handler is returned as an HTML page, which the frontend shows as a
+// bare "Upload failed" with no reason.
 const handleMulterError = (err, req, res, next) => {
   if (err instanceof multer.MulterError) {
     if (err.code === 'LIMIT_FILE_SIZE') {
@@ -108,11 +113,98 @@ const handleMulterError = (err, req, res, next) => {
     }
     return res.status(400).json({ error: `Upload error: ${err.message}` });
   }
-  next(err);
+
+  console.error('Upload error:', err);
+
+  if (err.code === 'EACCES' || err.code === 'EPERM') {
+    return res.status(500).json({ error: 'Storage path is not writable. Please contact administrator.' });
+  }
+  if (err.code === 'ENOSPC') {
+    return res.status(507).json({ error: 'No space left on the storage device.' });
+  }
+
+  return res.status(500).json({ error: err.message || 'Server error during upload' });
 };
 
-// Upload files (multiple)
+/**
+ * Resolve (creating as needed) the chain of folders a relative path implies.
+ *
+ * "Trip/Day 1/img.jpg" uploaded into folder X yields X > Trip > Day 1, reusing
+ * any of those that already exist so re-uploading a folder does not duplicate it.
+ */
+async function ensureFolderChain(ownerId, rootPath, parentFolderId, segments) {
+  let parentId = parentFolderId || null;
+  let currentPath = rootPath;
+
+  if (parentId) {
+    const parentFolder = await Folder.findOne({ _id: parentId, owner: ownerId });
+    if (!parentFolder) {
+      throw Object.assign(new Error('Target folder not found'), { statusCode: 404 });
+    }
+    currentPath = parentFolder.path;
+  }
+
+  for (const name of segments) {
+    let folder = await Folder.findOne({ name, parent: parentId, owner: ownerId });
+
+    if (!folder) {
+      currentPath = path.join(currentPath, name);
+      folder = await Folder.create({ name, owner: ownerId, parent: parentId, path: currentPath });
+    } else {
+      currentPath = folder.path;
+    }
+
+    parentId = folder._id;
+  }
+
+  await fs.ensureDir(currentPath);
+
+  return { folderId: parentId, dirPath: currentPath };
+}
+
+/**
+ * Parse the client-supplied relative paths for a folder upload.
+ *
+ * Sent as a JSON array positionally aligned with `files`; entries look like
+ * "Trip/Day 1/img.jpg". Anything that tries to escape the user's root
+ * ("../", absolute paths) is stripped.
+ */
+function parseRelativePaths(rawValue, fileCount) {
+  const paths = new Array(fileCount).fill(null);
+
+  if (!rawValue) return paths;
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawValue);
+  } catch {
+    return paths;
+  }
+
+  if (!Array.isArray(parsed)) return paths;
+
+  parsed.slice(0, fileCount).forEach((value, index) => {
+    if (typeof value !== 'string' || value.trim() === '') return;
+
+    const segments = value
+      .split(/[\\/]+/)
+      .map((segment) => segment.trim())
+      .filter((segment) => segment !== '' && segment !== '.' && segment !== '..');
+
+    // Last segment is the filename itself; the rest are the folders to create.
+    if (segments.length > 1) {
+      paths[index] = segments.slice(0, -1);
+    }
+  });
+
+  return paths;
+}
+
+// Upload files (multiple). Supports folder uploads: send `relativePaths` as a
+// JSON array of "Folder/Sub/name.ext" strings, aligned with `files`.
 router.post('/upload', validateExternalToken, upload.array('files', 10), handleMulterError, async (req, res) => {
+  const stagedPaths = (req.files || []).map((file) => file.path);
+
   try {
     if (!req.files || req.files.length === 0) {
       return res.status(400).json({ error: 'No files uploaded' });
@@ -121,12 +213,11 @@ router.post('/upload', validateExternalToken, upload.array('files', 10), handleM
     const { folderId } = req.body;
 
     // Get user details for storage quota check
-    const userDetails = await UserDetails.findOne({ externalUserId: req.user._id });
+    const userDetails = req.userDetails || await UserDetails.findOne({ externalUserId: req.user._id });
 
     if (!userDetails) {
-      // Delete uploaded files
-      for (const file of req.files) {
-        await fs.remove(file.path);
+      for (const stagedPath of stagedPaths) {
+        await fs.remove(stagedPath).catch(() => {});
       }
       return res.status(404).json({ error: 'User details not found' });
     }
@@ -136,71 +227,89 @@ router.post('/upload', validateExternalToken, upload.array('files', 10), handleM
 
     // Check storage quota
     if (!userDetails.hasSpace(totalSize)) {
-      // Delete uploaded files
-      for (const file of req.files) {
-        await fs.remove(file.path);
+      for (const stagedPath of stagedPaths) {
+        await fs.remove(stagedPath).catch(() => {});
       }
       return res.status(400).json({ error: 'Not enough storage space' });
     }
 
-    const uploadedFiles = [];
+    const rootPath = getUserRootPath(userDetails, req.user._id);
+    const relativeFolders = parseRelativePaths(req.body.relativePaths, req.files.length);
 
-    for (const file of req.files) {
+    const uploadedFiles = [];
+    const skippedFiles = [];
+    let storedSize = 0;
+
+    for (const [index, file] of req.files.entries()) {
+      // Where this file belongs: the folder the user is browsing, plus any
+      // sub-folders carried by its relative path when a folder was uploaded.
+      const { folderId: targetFolderId, dirPath } = await ensureFolderChain(
+        req.user._id,
+        rootPath,
+        folderId || null,
+        relativeFolders[index] || []
+      );
+
       // Check if file with same name already exists in the same folder
       const existingFile = await File.findOne({
         originalName: file.originalname,
-        folder: folderId || null,
+        folder: targetFolderId,
         owner: req.user._id
       });
 
       if (existingFile) {
-        // Delete the uploaded file since it's a duplicate
-        await fs.remove(file.path);
-        continue; // Skip this file
+        // Drop the staged copy since it's a duplicate
+        await fs.remove(file.path).catch(() => {});
+        skippedFiles.push(file.originalname);
+        continue;
       }
 
-      const fileType = File.getFileType(file.mimetype);
+      // Move out of staging into its real home
+      const finalPath = path.join(dirPath, file.filename);
+      await fs.move(file.path, finalPath, { overwrite: false });
 
-      // Extract metadata from file
-      const metadata = await extractMetadata(file.path, file.mimetype);
+      const fileType = File.getFileType(file.mimetype);
+      const metadata = await extractMetadata(finalPath, file.mimetype);
 
       const newFile = new File({
         name: file.filename,
         originalName: file.originalname,
         mimeType: file.mimetype,
         size: file.size,
-        path: file.path,
+        path: finalPath,
         owner: req.user._id,
-        folder: folderId || null,
+        folder: targetFolderId,
         fileType,
         metadata
       });
 
       await newFile.save();
       uploadedFiles.push(newFile);
+      storedSize += file.size;
     }
 
-    // Update user's used storage
-    await UserDetails.findOneAndUpdate(
-      { externalUserId: req.user._id },
-      { $inc: { usedStorage: totalSize } }
-    );
+    // Update user's used storage - only for what was actually kept
+    if (storedSize > 0) {
+      await UserDetails.findOneAndUpdate(
+        { externalUserId: req.user._id },
+        { $inc: { usedStorage: storedSize } }
+      );
+    }
 
     res.status(201).json({
       message: 'Files uploaded successfully',
-      files: uploadedFiles
+      files: uploadedFiles,
+      skipped: skippedFiles
     });
   } catch (error) {
     console.error('Upload error:', error);
 
-    // Clean up uploaded files on error
-    if (req.files) {
-      for (const file of req.files) {
-        await fs.remove(file.path).catch(() => {});
-      }
+    // Clean up anything still sitting in staging
+    for (const stagedPath of stagedPaths) {
+      await fs.remove(stagedPath).catch(() => {});
     }
 
-    res.status(500).json({ error: 'Server error during upload' });
+    res.status(error.statusCode || 500).json({ error: error.message || 'Server error during upload' });
   }
 });
 
@@ -320,8 +429,14 @@ router.put('/bulk-move', validateExternalToken, async (req, res) => {
       return res.status(400).json({ error: 'No files specified' });
     }
 
+    // Get user details for storage path
+    const userDetails = await UserDetails.findOne({ externalUserId: req.user._id });
+    if (!userDetails) {
+      return res.status(404).json({ error: 'User details not found' });
+    }
+
     // Get target folder path if provided
-    let targetPath = path.join(req.user.storagePath, req.user._id.toString());
+    let targetPath = getUserRootPath(userDetails, req.user._id);
     if (targetFolderId) {
       const targetFolder = await Folder.findOne({ _id: targetFolderId, owner: req.user._id });
       if (!targetFolder) {
@@ -329,6 +444,8 @@ router.put('/bulk-move', validateExternalToken, async (req, res) => {
       }
       targetPath = targetFolder.path;
     }
+
+    await fs.ensureDir(targetPath);
 
     const movedFiles = [];
 
@@ -369,8 +486,14 @@ router.post('/bulk-copy', validateExternalToken, async (req, res) => {
       return res.status(400).json({ error: 'No files specified' });
     }
 
+    // Get user details for storage path + quota
+    const userDetails = await UserDetails.findOne({ externalUserId: req.user._id });
+    if (!userDetails) {
+      return res.status(404).json({ error: 'User details not found' });
+    }
+
     // Get target folder path if provided
-    let targetPath = path.join(req.user.storagePath, req.user._id.toString());
+    let targetPath = getUserRootPath(userDetails, req.user._id);
     if (targetFolderId) {
       const targetFolder = await Folder.findOne({ _id: targetFolderId, owner: req.user._id });
       if (!targetFolder) {
@@ -378,6 +501,8 @@ router.post('/bulk-copy', validateExternalToken, async (req, res) => {
       }
       targetPath = targetFolder.path;
     }
+
+    await fs.ensureDir(targetPath);
 
     const copiedFiles = [];
     let totalCopySize = 0;
@@ -390,7 +515,7 @@ router.post('/bulk-copy', validateExternalToken, async (req, res) => {
     }
 
     // Check storage quota
-    if (!req.user.hasSpace(totalCopySize)) {
+    if (!userDetails.hasSpace(totalCopySize)) {
       return res.status(400).json({ error: 'Not enough storage space for copying' });
     }
 

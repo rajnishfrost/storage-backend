@@ -49,6 +49,21 @@ const userDetailsSchema = new mongoose.Schema({
     default: './uploads' // null = no dedicated path (seeded/super_admin)
   },
 
+  // true  -> storagePath IS this user's root, files sit directly inside it.
+  //          Set when an admin assigns a directory of their own.
+  // false -> storagePath is shared with other users, so this user is isolated
+  //          into <storagePath>/<externalUserId>.
+  useDedicatedPath: {
+    type: Boolean,
+    default: false
+  },
+
+  // Last time the assigned path was walked and indexed into MongoDB
+  lastScanAt: {
+    type: Date,
+    default: null
+  },
+
   storagePaths: [{
     type: String
   }],
