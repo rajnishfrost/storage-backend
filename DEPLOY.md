@@ -155,9 +155,18 @@ curl -s http://localhost:3002/ | grep -o 'assets/index-[A-Za-z0-9]*\.js'
 
 ## Thumbnails
 
-Grid me photos/videos ki chhoti compressed preview dikhti hai (~400px JPEG,
-quality 60), original file nahi. Pehli request pe banti hai aur
-`.thumbnails/` me cache ho jaati hai — file id se, do level shard karke.
+Original file sirf download pe jaati hai. Dekhne ke liye do chhote size
+banaye jaate hain, dono `.thumbnails/` me cache hote hain:
+
+| Kahan | Size | Endpoint |
+|---|---|---|
+| Grid tile | 400px, q60 | `/api/files/thumbnail/:id` |
+| Full-screen viewer | 1920px, q78 | `/api/files/preview/:id` |
+| **Download** | **original, chheda nahi** | `/api/files/download/:id` |
+
+Video ka `preview` nahi banta — playback file ko hi byte-range se stream
+karta hai (`Accept-Ranges`), to player utna hi kheenchta hai jitna chal raha
+hai. 2 GB clip kholne pe poori file download nahi hoti.
 
 - **Images** — sharp se. HEIC (iPhone) sharp se decode nahi hota, wo ffmpeg
   se banta hai (apne aap fallback ho jaata hai).
@@ -173,12 +182,13 @@ Warna pehli baar browse karte waqt tiles ek-ek karke bharenge:
 
 ```bash
 cd "/media/rajnish/Local Disk/Website_Projects/storage/storage-backend"
-node scripts/warmThumbnails.js                       # sab
+node scripts/warmThumbnails.js                       # grid tiles (sab)
 node scripts/warmThumbnails.js --type image          # sirf photos
+node scripts/warmThumbnails.js --variant preview     # viewer-size copies
 node scripts/warmThumbnails.js --email a@b.com       # ek user
 ```
 
-Rafta: ~15 photos/second, ~2 videos/second.
+Rafta: ~15 photos/second (thumb), ~3/second (preview), ~2 videos/second.
 
 ### Cache reset karna ho
 

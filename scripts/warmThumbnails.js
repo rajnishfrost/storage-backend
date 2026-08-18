@@ -9,13 +9,14 @@
  *   node scripts/warmThumbnails.js                  # every image and video
  *   node scripts/warmThumbnails.js --email a@b.com  # one user only
  *   node scripts/warmThumbnails.js --type video     # image | video
+ *   node scripts/warmThumbnails.js --variant preview   # viewer-sized copies
  */
 const mongoose = require('mongoose');
 require('dotenv').config();
 
 const File = require('../models/File');
 const UserDetails = require('../models/UserDetails');
-const { getOrCreateThumbnail } = require('../utils/thumbnails');
+const { getOrCreateDerivative } = require('../utils/thumbnails');
 
 const argOf = (name) => {
   const index = process.argv.indexOf(name);
@@ -25,7 +26,9 @@ const argOf = (name) => {
 async function main() {
   await mongoose.connect(process.env.MONGODB_URI);
 
-  const query = { fileType: { $in: ['image', 'video'] } };
+  // Only images have a viewer-sized copy; video playback streams the file.
+  const variant = argOf('--variant') === 'preview' ? 'preview' : 'thumb';
+  const query = { fileType: variant === 'preview' ? 'image' : { $in: ['image', 'video'] } };
 
   const type = argOf('--type');
   if (type) query.fileType = type;
@@ -42,7 +45,7 @@ async function main() {
   }
 
   const total = await File.countDocuments(query);
-  console.log(`${total} file(s) to warm\n`);
+  console.log(`${total} file(s) to warm (${variant})\n`);
 
   let done = 0;
   let built = 0;
@@ -56,7 +59,7 @@ async function main() {
   let batch = [];
 
   const flush = async () => {
-    const results = await Promise.all(batch.map((file) => getOrCreateThumbnail(file)));
+    const results = await Promise.all(batch.map((file) => getOrCreateDerivative(file, variant)));
 
     results.forEach((result) => (result ? built++ : failed++));
     done += batch.length;
