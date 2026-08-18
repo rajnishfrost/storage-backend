@@ -153,6 +153,44 @@ curl -s http://localhost:3002/ | grep -o 'assets/index-[A-Za-z0-9]*\.js'
 
 ---
 
+## Thumbnails
+
+Grid me photos/videos ki chhoti compressed preview dikhti hai (~400px JPEG,
+quality 60), original file nahi. Pehli request pe banti hai aur
+`.thumbnails/` me cache ho jaati hai — file id se, do level shard karke.
+
+- **Images** — sharp se. HEIC (iPhone) sharp se decode nahi hota, wo ffmpeg
+  se banta hai (apne aap fallback ho jaata hai).
+- **Videos** — ffmpeg se, 1 second wala frame (0s pe aksar black frame hota
+  hai). 1s se chhoti clip ho to pehla frame.
+- ffmpeg `ffmpeg-static` npm package se aata hai — system pe install karne ki
+  zaroorat nahi.
+- Ek waqt me zyada se zyada `cpus-2` thumbnails banti hain, baaki queue me.
+
+### Bade import ke baad pre-warm karo
+
+Warna pehli baar browse karte waqt tiles ek-ek karke bharenge:
+
+```bash
+cd "/media/rajnish/Local Disk/Website_Projects/storage/storage-backend"
+node scripts/warmThumbnails.js                       # sab
+node scripts/warmThumbnails.js --type image          # sirf photos
+node scripts/warmThumbnails.js --email a@b.com       # ek user
+```
+
+Rafta: ~15 photos/second, ~2 videos/second.
+
+### Cache reset karna ho
+
+```bash
+rm -rf "/media/rajnish/Local Disk/Website_Projects/storage/storage-backend/.thumbnails"
+```
+
+Dobara maangne pe apne aap ban jaayengi. `.thumbnails/` gitignored hai aur
+`UPLOAD_PATH` se alag hai, to user ki files me kuch add nahi hota.
+
+---
+
 ## Sab kuch band / chalu
 
 ```bash
@@ -226,6 +264,8 @@ Browser me:
 | `CORS blocked: <origin>` | Origin allowlist me nahi | `server.js` ka `allowedOrigins`, ya `CORS_ORIGINS` env |
 | Site bahar se nahi khulti, localhost pe chalti hai | Rathole tunnel down | tmux window 0 dekho, `rathole ~/rathole/client.toml` |
 | `npm run build` fail | Dependency mismatch | `rm -rf node_modules && npm install` |
+| Grid me photo ki jagah khali tile | Thumbnail nahi ban paayi (corrupt file) | backend log dekho: `Image thumbnail failed for <id>` |
+| Pehli baar folder kholne pe tiles dhire bhar rahi hain | Cache khali hai | `node scripts/warmThumbnails.js` chalao |
 
 ---
 
