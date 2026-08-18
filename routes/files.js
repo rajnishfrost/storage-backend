@@ -9,6 +9,19 @@ const UserDetails = require('../models/UserDetails');
 const validateExternalToken = require('../middleware/validateExternalToken');
 const { extractMetadata } = require('../utils/metadataExtractor');
 const { getUserRootPath, getUploadStagingPath } = require('../utils/storagePaths');
+const { getOrCreateThumbnail, removeThumbnail } = require('../utils/thumbnails');
+const mime = require('mime-types');
+
+/**
+ * Some clients send "application/octet-stream" for everything. Trust the
+ * extension in that case, otherwise photos and videos get filed as "other"
+ * and never get a thumbnail.
+ */
+const resolveMimeType = (file) => {
+  const claimed = file.mimetype;
+  if (claimed && claimed !== 'application/octet-stream') return claimed;
+  return mime.lookup(file.originalname) || claimed || 'application/octet-stream';
+};
 const Share = require('../models/Share');
 
 // Configure multer for file uploads.
@@ -268,13 +281,14 @@ router.post('/upload', validateExternalToken, upload.array('files', 10), handleM
       const finalPath = path.join(dirPath, file.filename);
       await fs.move(file.path, finalPath, { overwrite: false });
 
-      const fileType = File.getFileType(file.mimetype);
-      const metadata = await extractMetadata(finalPath, file.mimetype);
+      const mimeType = resolveMimeType(file);
+      const fileType = File.getFileType(mimeType);
+      const metadata = await extractMetadata(finalPath, mimeType);
 
       const newFile = new File({
         name: file.filename,
         originalName: file.originalname,
-        mimeType: file.mimetype,
+        mimeType,
         size: file.size,
         path: finalPath,
         owner: req.user._id,
@@ -310,6 +324,59 @@ router.post('/upload', validateExternalToken, upload.array('files', 10), handleM
     }
 
     res.status(error.statusCode || 500).json({ error: error.message || 'Server error during upload' });
+  }
+});
+
+/**
+ * The file, if this user owns it or somebody shared it with them. Otherwise null.
+ */
+async function findAccessibleFile(fileId, user) {
+  const owned = await File.findOne({ _id: fileId, owner: user._id });
+  if (owned) return owned;
+
+  const file = await File.findById(fileId);
+  if (!file) return null;
+
+  const share = await Share.findOne({
+    itemId: fileId,
+    itemType: 'file',
+    isActive: true,
+    $or: [{ 'sharedWith.email': user.email }, { 'sharedWith.userId': user._id }]
+  });
+
+  return share ? file : null;
+}
+
+// Thumbnail - a small, heavily compressed preview.
+//
+// The grid used to point <img> at the original file, so opening a folder of
+// 50 photos pulled down every full-resolution photo. Videos were worse: a
+// <video> element fetches a chunk of the file just to show one frame. This
+// serves a ~400px JPEG instead, generated once and cached on disk.
+router.get('/thumbnail/:fileId', validateExternalToken, async (req, res) => {
+  try {
+    const file = await findAccessibleFile(req.params.fileId, req.user);
+
+    if (!file) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+
+    const thumbPath = await getOrCreateThumbnail(file);
+
+    // No preview for this type (or the source could not be decoded) - the
+    // client falls back to a file-type icon.
+    if (!thumbPath) {
+      return res.status(404).json({ error: 'No preview available' });
+    }
+
+    // Content is immutable for a given file id, so let the browser keep it.
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+
+    res.sendFile(path.resolve(thumbPath));
+  } catch (error) {
+    console.error('Thumbnail error:', error);
+    res.status(500).json({ error: 'Server error' });
   }
 });
 
@@ -575,6 +642,7 @@ router.delete('/:fileId', validateExternalToken, async (req, res) => {
 
     // Delete physical file
     await fs.remove(file.path).catch(() => {});
+    await removeThumbnail(file._id);
 
     // Update user's used storage
     await UserDetails.findOneAndUpdate(

@@ -8,3 +8,6 @@ uploads/
 # Secrets - never commit
 .env
 .env.local
+
+# Generated thumbnail cache
+.thumbnails/

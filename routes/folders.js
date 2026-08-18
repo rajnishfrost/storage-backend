@@ -8,6 +8,7 @@ const UserDetails = require('../models/UserDetails');
 const Share = require('../models/Share');
 const validateExternalToken = require('../middleware/validateExternalToken');
 const { getUserRootPath } = require('../utils/storagePaths');
+const { removeThumbnail } = require('../utils/thumbnails');
 
 // Get all folders for current user (all folders regardless of parent)
 router.get('/all', validateExternalToken, async (req, res) => {
@@ -119,6 +120,7 @@ async function deleteFolderRecursive(folderId, userId) {
   for (const file of files) {
     totalSize += file.size;
     await fs.remove(file.path).catch(() => {}); // Delete physical file
+    await removeThumbnail(file._id);
     await File.findByIdAndDelete(file._id); // Delete from database
   }
 
