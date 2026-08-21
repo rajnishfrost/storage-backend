@@ -11,6 +11,7 @@ const { extractMetadata } = require('../utils/metadataExtractor');
 const { getUserRootPath, getUploadStagingPath } = require('../utils/storagePaths');
 const { getOrCreateDerivative, removeThumbnail } = require('../utils/thumbnails');
 const { streamFileWithRange } = require('../utils/streamFile');
+const { getVideo360Path, removeVideo360 } = require('../utils/videoVariants');
 const archiver = require('archiver');
 const { createManifest, consumeManifest } = require('../utils/archiveManifest');
 const { hasFileShareAccess } = require('../utils/shareAccess');
@@ -609,6 +610,18 @@ router.get('/view/:fileId', validateExternalToken, async (req, res) => {
       return res.status(404).json({ error: 'File not found' });
     }
 
+    // Videos play from the 360p copy when one exists: the originals here are
+    // 4K at tens of Mbps, and most are HEVC, which several browsers will not
+    // decode at all. Falls back to the original until the copy is built, and
+    // downloads are never affected - /download always serves the original.
+    if (file.fileType === 'video') {
+      const path360 = getVideo360Path(file._id);
+
+      if (await fs.pathExists(path360)) {
+        return streamFileWithRange(req, res, path360, 'video/mp4');
+      }
+    }
+
     await streamFileWithRange(req, res, file.path, file.mimeType);
   } catch (error) {
     console.error('View file error:', error);
@@ -772,6 +785,7 @@ router.delete('/:fileId', validateExternalToken, async (req, res) => {
     // Delete physical file
     await fs.remove(file.path).catch(() => {});
     await removeThumbnail(file._id);
+    await removeVideo360(file._id);
 
     // Update user's used storage
     await UserDetails.findOneAndUpdate(
