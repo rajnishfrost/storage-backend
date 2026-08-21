@@ -1,6 +1,19 @@
 const fs = require('fs-extra');
 
 /**
+ * MIME type to advertise when streaming for playback.
+ *
+ * A .MOV is an ISO base media file, the same container family as .mp4, but
+ * browsers routinely refuse a <video> served as "video/quicktime" even when
+ * the track inside is plain H.264 they can decode. Labelling it video/mp4
+ * lets those play. It changes nothing for a clip whose codec is unsupported
+ * (HEVC), and downloads are unaffected - those keep the real type so the file
+ * saves correctly.
+ */
+const playbackMimeType = (mimeType) =>
+  mimeType === 'video/quicktime' ? 'video/mp4' : mimeType;
+
+/**
  * Stream a file to the response, honouring HTTP byte ranges.
  *
  * Every viewer endpoint needs this and each had grown its own copy, all of
@@ -17,7 +30,7 @@ async function streamFileWithRange(req, res, filePath, mimeType) {
   // Trust the file on disk rather than a size recorded at upload time.
   const { size } = await fs.stat(filePath);
 
-  res.setHeader('Content-Type', mimeType || 'application/octet-stream');
+  res.setHeader('Content-Type', playbackMimeType(mimeType) || 'application/octet-stream');
   res.setHeader('Accept-Ranges', 'bytes');
 
   const range = req.headers.range;
@@ -62,4 +75,4 @@ async function streamFileWithRange(req, res, filePath, mimeType) {
   stream.pipe(res);
 }
 
-module.exports = { streamFileWithRange };
+module.exports = { streamFileWithRange, playbackMimeType };
