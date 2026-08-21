@@ -34,7 +34,7 @@ router.get('/', validateExternalToken, async (req, res) => {
       query.parent = null; // Root folders
     }
 
-    const folders = await Folder.find(query).sort({ createdAt: -1 });
+    const folders = await Folder.find(query).sort({ createdAt: -1, _id: -1 });
 
     res.json(folders);
   } catch (error) {
@@ -428,7 +428,7 @@ router.get('/shared/:folderId', validateExternalToken, async (req, res) => {
 
     const [folders, files] = await Promise.all([
       Folder.find({ parent: folderId }).select('name createdAt').sort({ name: 1 }),
-      File.find({ folder: folderId }).select('originalName name mimeType size fileType createdAt _id').sort({ createdAt: -1 })
+      File.find({ folder: folderId }).select('originalName name mimeType size fileType createdAt _id').sort({ createdAt: -1, _id: -1 })
     ]);
 
     res.json({ folders, files });

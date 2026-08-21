@@ -349,7 +349,7 @@ router.get('/user-folders/:userId', validateExternalToken, hasModule('user-manag
       query.parent = null;
     }
 
-    const folders = await Folder.find(query).sort({ createdAt: -1 });
+    const folders = await Folder.find(query).sort({ createdAt: -1, _id: -1 });
     res.json(folders);
   } catch (error) {
     console.error('Error fetching user folders:', error);
@@ -381,7 +381,9 @@ router.get('/user-files/:userId', validateExternalToken, hasModule('user-managem
 
     const totalFiles = await File.countDocuments(query);
     const files = await File.find(query)
-      .sort({ createdAt: -1 })
+      // _id breaks ties: createdAt is not unique after a bulk scan, and an
+      // unstable order makes paging repeat and skip files.
+      .sort({ createdAt: -1, _id: -1 })
       .skip(skip)
       .limit(limitNum);
 

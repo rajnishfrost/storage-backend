@@ -95,9 +95,15 @@ router.get('/', validateExternalToken, async (req, res) => {
     // Get total count for pagination info
     const totalFiles = await File.countDocuments(query);
 
-    // Get paginated files
+    // Get paginated files.
+    //
+    // _id breaks ties. createdAt alone is not unique - a scan inserts in bulk,
+    // so hundreds of files share a millisecond - and Mongo does not promise a
+    // stable order for equal sort keys. Paging over that returned some files
+    // on two pages and others on none, which reads as the grid repeating
+    // itself while scrolling.
     const files = await File.find(query)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .skip(skip)
       .limit(limitNum);
 
