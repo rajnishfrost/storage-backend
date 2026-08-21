@@ -24,7 +24,7 @@ router.get('/all', validateExternalToken, async (req, res) => {
 // Get all folders for current user
 router.get('/', validateExternalToken, async (req, res) => {
   try {
-    const { parent } = req.query;
+    const { parent, sortBy, sortOrder } = req.query;
 
     const query = { owner: req.user._id };
 
@@ -34,7 +34,15 @@ router.get('/', validateExternalToken, async (req, res) => {
       query.parent = null; // Root folders
     }
 
-    const folders = await Folder.find(query).sort({ createdAt: -1, _id: -1 });
+    // Same ordering the files use, so folders and files above them agree.
+    // A folder has no size, so sorting by size falls back to the name.
+    const SORT_FIELDS = { name: 'name', date: 'createdAt', size: 'name' };
+    const sortField = SORT_FIELDS[sortBy] || 'createdAt';
+    const direction = sortOrder === 'asc' ? 1 : -1;
+
+    const folders = await Folder.find(query)
+      .sort({ [sortField]: direction, _id: direction })
+      .collation({ locale: 'en', strength: 2, numericOrdering: true });
 
     res.json(folders);
   } catch (error) {

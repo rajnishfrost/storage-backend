@@ -72,7 +72,7 @@ const upload = multer({
 // Get all files for current user with pagination
 router.get('/', validateExternalToken, async (req, res) => {
   try {
-    const { folder, page = 1, limit = 100, fileType } = req.query;
+    const { folder, page = 1, limit = 100, fileType, sortBy, sortOrder } = req.query;
 
     const query = { owner: req.user._id };
 
@@ -87,6 +87,21 @@ router.get('/', validateExternalToken, async (req, res) => {
       query.fileType = fileType;
     }
 
+    // Sort on the server, in the same order the pages are cut from.
+    //
+    // The client used to re-sort each page after it arrived, so page 2's files
+    // were interleaved into page 1 and everything already on screen jumped
+    // around. Ordering here makes each page purely additive.
+    const SORT_FIELDS = { name: 'originalName', date: 'createdAt', size: 'size' };
+    const sortField = SORT_FIELDS[sortBy] || 'createdAt';
+    const direction = sortOrder === 'asc' ? 1 : -1;
+
+    // _id breaks ties. No sort field here is unique - a scan inserts in bulk,
+    // so hundreds of files share a createdAt, and names or sizes repeat freely
+    // - and Mongo gives no stable order for equal keys. Paging over an
+    // unstable order returned some files twice and others never.
+    const sort = { [sortField]: direction, _id: direction };
+
     // Calculate pagination
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
@@ -95,15 +110,12 @@ router.get('/', validateExternalToken, async (req, res) => {
     // Get total count for pagination info
     const totalFiles = await File.countDocuments(query);
 
-    // Get paginated files.
-    //
-    // _id breaks ties. createdAt alone is not unique - a scan inserts in bulk,
-    // so hundreds of files share a millisecond - and Mongo does not promise a
-    // stable order for equal sort keys. Paging over that returned some files
-    // on two pages and others on none, which reads as the grid repeating
-    // itself while scrolling.
+    // Get paginated files
     const files = await File.find(query)
-      .sort({ createdAt: -1, _id: -1 })
+      .sort(sort)
+      // strength 2 so "IMG_1.jpg" and "img_2.jpg" sort together rather than
+      // all upper-case names landing before all lower-case ones
+      .collation({ locale: 'en', strength: 2, numericOrdering: true })
       .skip(skip)
       .limit(limitNum);
 
