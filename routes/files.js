@@ -13,6 +13,7 @@ const { getOrCreateDerivative, removeThumbnail } = require('../utils/thumbnails'
 const { streamFileWithRange } = require('../utils/streamFile');
 const archiver = require('archiver');
 const { createManifest, consumeManifest } = require('../utils/archiveManifest');
+const { hasFileShareAccess } = require('../utils/shareAccess');
 const mime = require('mime-types');
 
 /**
@@ -340,14 +341,9 @@ async function findAccessibleFile(fileId, user) {
   const file = await File.findById(fileId);
   if (!file) return null;
 
-  const share = await Share.findOne({
-    itemId: fileId,
-    itemType: 'file',
-    isActive: true,
-    $or: [{ 'sharedWith.email': user.email }, { 'sharedWith.userId': user._id }]
-  });
-
-  return share ? file : null;
+  // Counts a share on the file itself or on any folder above it - sharing a
+  // folder is meant to share what is inside it.
+  return (await hasFileShareAccess(file, user)) ? file : null;
 }
 
 // Thumbnail - a small, heavily compressed preview.
@@ -566,32 +562,13 @@ router.get('/archive/:archiveId', validateExternalToken, async (req, res) => {
 // Download file
 router.get('/download/:fileId', validateExternalToken, async (req, res) => {
   try {
-    const { fileId } = req.params;
-
-    // Check ownership first, then share access
-    let file = await File.findOne({ _id: fileId, owner: req.user._id });
-
-    if (!file) {
-      file = await File.findById(fileId);
-      if (file) {
-        const share = await Share.findOne({
-          itemId: fileId, itemType: 'file', isActive: true,
-          $or: [
-            { 'sharedWith.email': req.user.email },
-            { 'sharedWith.userId': req.user._id }
-          ]
-        });
-        if (!share) file = null;
-      }
-    }
+    const file = await findAccessibleFile(req.params.fileId, req.user);
 
     if (!file) {
       return res.status(404).json({ error: 'File not found' });
     }
 
-    // Check if file exists
-    const exists = await fs.pathExists(file.path);
-    if (!exists) {
+    if (!(await fs.pathExists(file.path))) {
       return res.status(404).json({ error: 'File not found on disk' });
     }
 
