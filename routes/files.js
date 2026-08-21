@@ -76,11 +76,11 @@ router.get('/', validateExternalToken, async (req, res) => {
 
     const query = { owner: req.user._id };
 
-    if (folder) {
-      query.folder = folder;
-    } else if (!fileType) {
-      query.folder = null; // Root files (skip folder filter when filtering by type across all)
-    }
+    // Always scope to the folder being viewed. A type filter narrows what is
+    // shown at this level; it is not a library-wide search. Skipping the
+    // folder constraint here meant picking "video" at the root listed every
+    // video in every folder, even though the root itself holds none.
+    query.folder = folder || null;
 
     // Filter by file type if specified
     if (fileType && fileType !== 'all') {
