@@ -43,6 +43,39 @@ router.get('/', validateExternalToken, async (req, res) => {
   }
 });
 
+// Breadcrumb trail for a folder: every ancestor, root first.
+//
+// The folder being viewed now lives in the URL so the back button works, which
+// means a reload or a pasted link arrives with only an id - the trail above the
+// grid has to be rebuilt from it.
+router.get('/:folderId/path', validateExternalToken, async (req, res) => {
+  try {
+    const trail = [];
+    let currentId = req.params.folderId;
+
+    // A tree deeper than this is a data problem; stop rather than loop forever
+    // if parent links ever form a cycle.
+    for (let depth = 0; currentId && depth < 64; depth++) {
+      const folder = await Folder.findOne({ _id: currentId, owner: req.user._id })
+        .select('name parent')
+        .lean();
+
+      if (!folder) {
+        // Unknown id, or someone else's folder - same answer either way.
+        return res.status(404).json({ error: 'Folder not found' });
+      }
+
+      trail.unshift({ id: String(folder._id), name: folder.name });
+      currentId = folder.parent || null;
+    }
+
+    res.json({ path: trail });
+  } catch (error) {
+    console.error('Folder path error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
 // Create new folder
 router.post('/', validateExternalToken, async (req, res) => {
   try {
