@@ -11,6 +11,8 @@ const { extractMetadata } = require('../utils/metadataExtractor');
 const { getUserRootPath, getUploadStagingPath } = require('../utils/storagePaths');
 const { getOrCreateDerivative, removeThumbnail } = require('../utils/thumbnails');
 const { streamFileWithRange } = require('../utils/streamFile');
+const archiver = require('archiver');
+const { createManifest, consumeManifest } = require('../utils/archiveManifest');
 const mime = require('mime-types');
 
 /**
@@ -410,6 +412,155 @@ router.get('/preview/:fileId', validateExternalToken, async (req, res) => {
     console.error('Preview error:', error);
     res.status(500).json({ error: 'Server error' });
   }
+});
+
+/**
+ * Every file inside a folder, with the path it should take inside the zip.
+ */
+async function collectFolderEntries(folderId, ownerId, prefix, entries, seen) {
+  if (seen.has(String(folderId))) return; // defensive: a cycle would recurse forever
+  seen.add(String(folderId));
+
+  const [files, subfolders] = await Promise.all([
+    File.find({ folder: folderId, owner: ownerId }).select('path originalName').lean(),
+    Folder.find({ parent: folderId, owner: ownerId }).select('name').lean()
+  ]);
+
+  for (const file of files) {
+    entries.push({ path: file.path, name: `${prefix}/${file.originalName}` });
+  }
+
+  for (const subfolder of subfolders) {
+    await collectFolderEntries(subfolder._id, ownerId, `${prefix}/${subfolder.name}`, entries, seen);
+  }
+}
+
+/**
+ * Make a name unique within the zip - two folders can legitimately hold files
+ * of the same name, and a zip with duplicates extracts unpredictably.
+ */
+function uniqueName(name, taken) {
+  if (!taken.has(name)) {
+    taken.add(name);
+    return name;
+  }
+
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+
+  let n = 2;
+  let candidate = `${stem} (${n})${ext}`;
+  while (taken.has(candidate)) {
+    n++;
+    candidate = `${stem} (${n})${ext}`;
+  }
+
+  taken.add(candidate);
+  return candidate;
+}
+
+// Stage a download of several files and/or whole folders.
+//
+// Returns an id the client then navigates to, rather than streaming here: a
+// navigation writes straight to disk, while fetching an archive over XHR would
+// hold the entire thing in memory first.
+router.post('/archive', validateExternalToken, async (req, res) => {
+  try {
+    const fileIds = Array.isArray(req.body.fileIds) ? req.body.fileIds : [];
+    const folderIds = Array.isArray(req.body.folderIds) ? req.body.folderIds : [];
+
+    if (fileIds.length === 0 && folderIds.length === 0) {
+      return res.status(400).json({ error: 'Nothing selected' });
+    }
+
+    const entries = [];
+    const seenFolders = new Set();
+
+    // Ownership is enforced here, once, by only ever selecting rows owned by
+    // this user - the id handed back cannot widen that.
+    const files = await File.find({ _id: { $in: fileIds }, owner: req.user._id })
+      .select('path originalName')
+      .lean();
+
+    for (const file of files) {
+      entries.push({ path: file.path, name: file.originalName });
+    }
+
+    const folders = await Folder.find({ _id: { $in: folderIds }, owner: req.user._id })
+      .select('name')
+      .lean();
+
+    for (const folder of folders) {
+      await collectFolderEntries(folder._id, req.user._id, folder.name, entries, seenFolders);
+    }
+
+    if (entries.length === 0) {
+      return res.status(404).json({ error: 'Nothing to download - the selection is empty' });
+    }
+
+    // Name the zip after the single thing being downloaded, when there is one.
+    let archiveName = 'download';
+    if (folders.length === 1 && files.length === 0) archiveName = folders[0].name;
+    else if (folders.length === 0 && files.length === 1) archiveName = 'files';
+
+    const archiveId = createManifest({
+      ownerId: req.user._id,
+      entries,
+      archiveName
+    });
+
+    res.json({ archiveId, fileCount: entries.length });
+  } catch (error) {
+    console.error('Archive prepare error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Stream a staged archive. Reached by navigation, so the token rides in the
+// query string the same way the viewer endpoints take it.
+router.get('/archive/:archiveId', validateExternalToken, async (req, res) => {
+  const manifest = consumeManifest(req.params.archiveId, req.user._id);
+
+  if (!manifest) {
+    return res.status(404).json({ error: 'This download link has expired. Select the items again.' });
+  }
+
+  const safeName = manifest.archiveName.replace(/[^\w.\- ]+/g, '_') || 'download';
+
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename="${safeName}.zip"`);
+
+  // store, not deflate: this library is photos and video, already compressed.
+  // Deflating them buys nothing and would peg the CPU for every download.
+  const archive = archiver('zip', { store: true });
+
+  archive.on('warning', (error) => {
+    // A missing file should not abort the rest of the archive.
+    if (error.code === 'ENOENT') return console.warn('Archive skipped missing file:', error.message);
+    console.error('Archive warning:', error);
+  });
+
+  archive.on('error', (error) => {
+    console.error('Archive error:', error);
+    res.destroy();
+  });
+
+  // Stop encoding if the user cancels the download.
+  res.on('close', () => {
+    if (!res.writableFinished) archive.abort();
+  });
+
+  archive.pipe(res);
+
+  const taken = new Set();
+  for (const entry of manifest.entries) {
+    if (await fs.pathExists(entry.path)) {
+      archive.file(entry.path, { name: uniqueName(entry.name, taken) });
+    }
+  }
+
+  archive.finalize();
 });
 
 // Download file
