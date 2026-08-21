@@ -349,7 +349,11 @@ router.get('/user-folders/:userId', validateExternalToken, hasModule('user-manag
       query.parent = null;
     }
 
-    const folders = await Folder.find(query).sort({ createdAt: -1, _id: -1 });
+    const folderSortField = { name: 'name', date: 'createdAt', size: 'name' }[req.query.sortBy] || 'createdAt';
+    const folderDirection = req.query.sortOrder === 'asc' ? 1 : -1;
+    const folders = await Folder.find(query)
+      .sort({ [folderSortField]: folderDirection, _id: folderDirection })
+      .collation({ locale: 'en', strength: 2, numericOrdering: true });
     res.json(folders);
   } catch (error) {
     console.error('Error fetching user folders:', error);
@@ -361,7 +365,7 @@ router.get('/user-folders/:userId', validateExternalToken, hasModule('user-manag
 router.get('/user-files/:userId', validateExternalToken, hasModule('user-management'), async (req, res) => {
   try {
     const { userId } = req.params;
-    const { folder, page = 1, limit = 50 } = req.query;
+    const { folder, page = 1, limit = 50, sortBy, sortOrder } = req.query;
 
     const userDetails = await UserDetails.findById(userId);
     if (!userDetails) {
@@ -375,15 +379,23 @@ router.get('/user-files/:userId', validateExternalToken, hasModule('user-managem
       query.folder = null;
     }
 
+    // Page in the order the caller asked for, so loading more only appends
+    // instead of reshuffling what is already on screen.
+    const SORT_FIELDS = { name: 'originalName', date: 'createdAt', size: 'size' };
+    const sortField = SORT_FIELDS[sortBy] || 'createdAt';
+    const direction = sortOrder === 'asc' ? 1 : -1;
+
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
     const skip = (pageNum - 1) * limitNum;
 
     const totalFiles = await File.countDocuments(query);
     const files = await File.find(query)
-      // _id breaks ties: createdAt is not unique after a bulk scan, and an
-      // unstable order makes paging repeat and skip files.
-      .sort({ createdAt: -1, _id: -1 })
+      // _id breaks ties: no sort field here is unique - a bulk scan shares
+      // timestamps, and names and sizes repeat - and an unstable order makes
+      // paging repeat and skip files.
+      .sort({ [sortField]: direction, _id: direction })
+      .collation({ locale: 'en', strength: 2, numericOrdering: true })
       .skip(skip)
       .limit(limitNum);
 
