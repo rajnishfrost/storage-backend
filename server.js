@@ -3,7 +3,7 @@ const mongoose = require('mongoose');
 const cors = require('cors');
 const helmet = require('helmet');
 const path = require('path');
-require('dotenv').config();
+require('./config/env'); // .env switch + .env.<APP_ENV>
 
 const authRoutes = require('./routes/auth');
 const userRoutes = require('./routes/users');

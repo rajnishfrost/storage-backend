@@ -11,7 +11,7 @@
 const { execFile } = require('child_process');
 const mongoose = require('mongoose');
 const ffmpegPath = require('ffmpeg-static');
-require('dotenv').config();
+require('../config/env');
 
 const File = require('../models/File');
 

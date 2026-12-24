@@ -12,7 +12,7 @@
  *   node scripts/warmThumbnails.js --variant preview   # viewer-sized copies
  */
 const mongoose = require('mongoose');
-require('dotenv').config();
+require('../config/env');
 
 const File = require('../models/File');
 const UserDetails = require('../models/UserDetails');

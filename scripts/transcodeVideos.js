@@ -15,7 +15,7 @@
  *   node scripts/transcodeVideos.js --smallest       # quickest wins first
  */
 const mongoose = require('mongoose');
-require('dotenv').config();
+require('../config/env');
 
 const File = require('../models/File');
 const UserDetails = require('../models/UserDetails');

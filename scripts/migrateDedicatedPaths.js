@@ -16,7 +16,7 @@
 const path = require('path');
 const fs = require('fs-extra');
 const mongoose = require('mongoose');
-require('dotenv').config();
+require('../config/env');
 
 const UserDetails = require('../models/UserDetails');
 const File = require('../models/File');

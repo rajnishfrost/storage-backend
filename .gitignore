@@ -11,3 +11,11 @@ uploads/
 
 # Generated thumbnail cache
 .thumbnails/
+
+# Env files (APP_ENV in .env selects .env.<APP_ENV>)
+.env
+.env.local
+.env.development
+.env.mac
+.env.production
+.env.bak-before-appenv
