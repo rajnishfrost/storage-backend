@@ -24,7 +24,9 @@ router.post('/signup', async (req, res) => {
       externalResponse = await axios.post(`${EXTERNAL_AUTH_API}/api/auth/signup`, {
         name,
         email,
-        password
+        password,
+        signup_platform: 'storage',
+        signup_way: 'email'
       });
     } catch (error) {
       // External API error (e.g., email already exists)
