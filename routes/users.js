@@ -111,6 +111,11 @@ router.post('/', validateExternalToken, hasModule('user-management'), async (req
       return res.status(400).json({ error: 'Invalid role' });
     }
 
+    // There is one super admin for every Lackoff app, set on Lackoff - never here.
+    if (roleDoc.name === 'super_admin') {
+      return res.status(403).json({ error: 'The super admin is the Lackoff super admin and cannot be given here' });
+    }
+
     // Only super admin can create admin users
     if (roleDoc.name === 'admin' && req.userDetails.roleName !== 'super_admin') {
       return res.status(403).json({ error: 'Only super admin can create admin users' });
@@ -218,6 +223,11 @@ router.put('/:userId', validateExternalToken, hasModule('user-management'), asyn
 
       if (!newRole) {
         return res.status(400).json({ error: 'Invalid role' });
+      }
+
+      // There is one super admin for every Lackoff app, set on Lackoff - never here.
+      if (newRole.name === 'super_admin') {
+        return res.status(403).json({ error: 'The super admin is the Lackoff super admin and cannot be given here' });
       }
 
       // Only super admin can change roles to admin

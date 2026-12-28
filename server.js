@@ -14,6 +14,8 @@ const adminRoutes = require('./routes/admin');
 const systemStorageRoutes = require('./routes/systemStorage');
 const shareRoutes = require('./routes/shares');
 const publicRoutes = require('./routes/public');
+const trashRoutes = require('./routes/trash');
+const { purgeExpired } = require('./utils/trash');
 
 const app = express();
 
@@ -57,6 +59,7 @@ app.use('/api/admin', adminRoutes);
 app.use('/api/system-storage', systemStorageRoutes);
 app.use('/api/shares', shareRoutes);
 app.use('/api/public', publicRoutes);
+app.use('/api/trash', trashRoutes);
 
 // Health check
 app.get('/api/health', (req, res) => {
@@ -118,80 +121,24 @@ const initializeApp = async () => {
       );
     }
 
-    // Get role IDs
-    const superAdminRole = await Role.findOne({ name: 'super_admin' });
-
-    // Create super admin in external API + local user_details if not exists
-    const UserDetails = require('./models/UserDetails');
-    const axios = require('axios');
-    const EXTERNAL_AUTH_API = process.env.EXTERNAL_AUTH_API || 'http://161.118.173.163:4000';
-
-    const superAdminEmail = process.env.SUPER_ADMIN_EMAIL || 'superadmin@cloudstore.com';
-    const superAdminPassword = process.env.SUPER_ADMIN_PASSWORD || 'SuperAdmin@123';
-
-    // Ensure super admin exists in local user_details
-    const superAdminExists = await UserDetails.findOne({ roleName: 'super_admin' });
-
-    if (!superAdminExists) {
-      try {
-        // Get or create super admin in external API
-        let externalUserId;
-
-        try {
-          const signupResponse = await axios.post(
-            `${EXTERNAL_AUTH_API}/api/auth/signup`,
-            {
-              name: 'Super Admin',
-              email: superAdminEmail,
-              password: superAdminPassword,
-              signup_platform: 'storage',
-              signup_way: 'seeded'
-            },
-            { headers: { 'x-internal-key': process.env.INTERNAL_API_KEY || '' } }
-          );
-          externalUserId = signupResponse.data._id;
-        } catch (signupError) {
-          // User already exists in external API - login to get their ID
-          const loginResponse = await axios.post(`${EXTERNAL_AUTH_API}/api/auth/login`, {
-            email: superAdminEmail,
-            password: superAdminPassword
-          });
-          externalUserId = loginResponse.data._id;
-        }
-
-        // Use findOneAndUpdate to handle both cases:
-        // - User doesn't exist → create as super_admin
-        // - User exists with 'user' role (auto-created by /auth/me) → upgrade to super_admin
-        await UserDetails.findOneAndUpdate(
-          { externalUserId },
-          {
-            $set: {
-              name: 'Super Admin',
-              email: superAdminEmail,
-              role: superAdminRole._id,
-              roleName: 'super_admin',
-              storageQuota: null,
-              storagePath: null,
-              isActive: true
-            },
-            $setOnInsert: {
-              usedStorage: 0
-            }
-          },
-          { upsert: true, new: true }
-        );
-
-        console.log('Super admin initialized:', superAdminEmail);
-      } catch (error) {
-        console.error('Failed to initialize super admin:', error.message);
-      }
-    }
+    // No Storage-only super admin: the one Lackoff super admin (lackoff.com/admin)
+    // manages Storage too. Lackoff marks them on /api/auth/me, and
+    // middleware/auth.js gives them full rights here.
 
     // Start server - bind to localhost only (reached via nginx reverse proxy)
     app.listen(PORT, '127.0.0.1', () => {
       console.log(`Server running on port ${PORT} (localhost only, behind nginx)`);
       console.log(`Local: http://localhost:${PORT}`);
     });
+
+    // Delete anything that has been in Trash for more than 30 days:
+    // once shortly after start-up, then every 6 hours.
+    const runPurge = () =>
+      purgeExpired()
+        .then((n) => n && console.log(`[trash] Deleted ${n} expired item(s)`))
+        .catch((err) => console.error('[trash] Purge failed:', err.message));
+    setTimeout(runPurge, 60 * 1000);
+    setInterval(runPurge, 6 * 60 * 60 * 1000);
   } catch (error) {
     console.error('Error initializing app:', error);
     process.exit(1);

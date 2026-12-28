@@ -626,4 +626,178 @@ router.get('/system/item', hasModule('ss-management'), async (req, res) => {
   }
 });
 
+// ========== BROWSING A SHARED SYSTEM FOLDER ==========
+// A system folder is shared by its path, not copied, so these read the disk on
+// every request: files added to or deleted from the folder later show up (or
+// disappear) for everyone it is shared with, straight away.
+
+const SYS_IMAGE = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'heic'];
+const SYS_VIDEO = ['mp4', 'webm', 'mov', 'avi', 'mkv', 'm4v'];
+const SYS_AUDIO = ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac'];
+const SYS_DOC = ['txt', 'md', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'ppt', 'pptx'];
+const systemFileType = (name) => {
+  const ext = path.extname(name).toLowerCase().slice(1);
+  if (SYS_IMAGE.includes(ext)) return 'image';
+  if (SYS_VIDEO.includes(ext)) return 'video';
+  if (SYS_AUDIO.includes(ext)) return 'audio';
+  if (ext === 'pdf') return 'pdf';
+  if (SYS_DOC.includes(ext)) return 'document';
+  return 'other';
+};
+
+// The active system share this user may open (a recipient or the sharer).
+const findSystemShare = async (req, types = ['system-folder', 'system-file']) => {
+  const userEmail = req.user.email?.toLowerCase();
+  const userId = req.user._id;
+  const share = await Share.findOne({
+    _id: req.params.shareId,
+    isActive: true,
+    itemType: { $in: types },
+    $or: [{ 'sharedWith.email': userEmail }, { 'sharedWith.userId': userId }, { sharedBy: userId }],
+  });
+  if (!share || !share.itemPath) return null;
+  if (share.expiresAt && share.expiresAt < new Date()) return null;
+  return share;
+};
+
+// Turn ?path= (relative to the shared folder) into a real path that is still
+// inside the shared folder, also after following symbolic links. null = outside.
+const resolveInsideShare = async (root, rel = '') => {
+  if (typeof rel !== 'string' || rel.includes('\0')) return null;
+  const cleaned = rel.replace(/^[/\\]+/, '');
+  const target = path.resolve(root, cleaned);
+  const inside = (base, p) => {
+    const r = path.relative(base, p);
+    return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+  };
+  if (!inside(root, target)) return null;
+  try {
+    const [realRoot, realTarget] = await Promise.all([fs.realpath(root), fs.realpath(target)]);
+    if (!inside(realRoot, realTarget)) return null;
+  } catch {
+    return undefined; // does not exist (any more)
+  }
+  return target;
+};
+
+// The file a request means: the shared file itself, or ?path= inside a shared folder.
+// null = not allowed, undefined = gone.
+const systemTarget = async (share, rel) => {
+  if (share.itemType === 'system-file') return (await fs.pathExists(share.itemPath)) ? share.itemPath : undefined;
+  return resolveInsideShare(share.itemPath, String(rel || ''));
+};
+
+// GET /shares/:shareId/system/browse?path=sub/folder — what is in the shared folder now
+router.get('/:shareId/system/browse', async (req, res) => {
+  try {
+    const share = await findSystemShare(req, ['system-folder']);
+    if (!share) return res.status(404).json({ error: 'Share not found or access denied' });
+
+    const rel = String(req.query.path || '');
+    const dir = await resolveInsideShare(share.itemPath, rel);
+    if (dir === null) return res.status(403).json({ error: 'Access denied' });
+    if (dir === undefined) return res.status(404).json({ error: 'This folder no longer exists' });
+
+    const stat = await fs.stat(dir);
+    if (!stat.isDirectory()) return res.status(400).json({ error: 'Not a folder' });
+
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    const folders = [];
+    const files = [];
+    await Promise.all(
+      entries
+        .filter((e) => !e.name.startsWith('.'))
+        .map(async (e) => {
+          const full = path.join(dir, e.name);
+          const relPath = path.relative(share.itemPath, full);
+          // Leave out links that point outside the shared folder.
+          if (e.isSymbolicLink() && !(await resolveInsideShare(share.itemPath, relPath))) return;
+          try {
+            const st = await fs.stat(full);
+            if (st.isDirectory()) folders.push({ name: e.name, path: relPath, modified: st.mtime });
+            else if (st.isFile()) {
+              files.push({
+                name: e.name,
+                path: relPath,
+                size: st.size,
+                modified: st.mtime,
+                fileType: systemFileType(e.name),
+                mimeType: getSystemMimeType(e.name),
+              });
+            }
+          } catch {
+            /* unreadable or vanished while listing: leave it out */
+          }
+        })
+    );
+    folders.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+
+    const accessType =
+      share.sharedWith.find((s) => s.email === req.user.email?.toLowerCase() || s.userId === req.user._id)?.accessType ||
+      'view';
+    res.json({ name: share.itemName, path: path.relative(share.itemPath, dir), accessType, folders, files });
+  } catch (error) {
+    console.error('Shared system folder browse error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// GET /shares/:shareId/system/file?path=sub/file.jpg[&download=1] — open or save a file in the shared folder
+router.get('/:shareId/system/file', async (req, res) => {
+  try {
+    const share = await findSystemShare(req);
+    if (!share) return res.status(404).json({ error: 'Share not found or access denied' });
+
+    const filePath = await systemTarget(share, req.query.path);
+    if (filePath === null) return res.status(403).json({ error: 'Access denied' });
+    if (filePath === undefined) return res.status(404).json({ error: 'This file no longer exists' });
+
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile()) return res.status(400).json({ error: 'Not a file' });
+
+    if (req.query.download === '1') return res.download(filePath, path.basename(filePath));
+    await streamFileWithRange(req, res, filePath, getSystemMimeType(filePath));
+  } catch (error) {
+    console.error('Shared system file error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// GET /shares/:shareId/system/thumb?path=  and  /system/preview?path=
+// Small JPEGs for the grid and the viewer, made once and kept on disk like the
+// ones for uploaded files. The cache key includes the file's size and change
+// time, so a replaced photo gets a new picture.
+const crypto = require('crypto');
+const { getOrCreateDerivative } = require('../utils/thumbnails');
+
+const systemDerivative = (variant) => async (req, res) => {
+  try {
+    const share = await findSystemShare(req);
+    if (!share) return res.status(404).json({ error: 'Share not found or access denied' });
+
+    const filePath = await systemTarget(share, req.query.path);
+    if (!filePath) return res.status(404).json({ error: 'No preview available' });
+
+    const stat = await fs.stat(filePath);
+    if (!stat.isFile()) return res.status(404).json({ error: 'No preview available' });
+    const fileType = systemFileType(filePath);
+    if (fileType !== 'image' && fileType !== 'video') return res.status(404).json({ error: 'No preview available' });
+
+    const id = crypto.createHash('sha1').update(`${filePath}|${stat.size}|${stat.mtimeMs}`).digest('hex');
+    const out = await getOrCreateDerivative({ _id: `${id}sys`, path: filePath, fileType }, variant);
+    if (!out) return res.status(404).json({ error: 'No preview available' });
+
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.sendFile(path.resolve(out));
+  } catch (error) {
+    console.error(`Shared system ${variant} error:`, error);
+    res.status(500).json({ error: 'Server error' });
+  }
+};
+
+router.get('/:shareId/system/thumb', systemDerivative('thumb'));
+router.get('/:shareId/system/preview', systemDerivative('preview'));
+
 module.exports = router;

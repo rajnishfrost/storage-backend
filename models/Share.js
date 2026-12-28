@@ -59,6 +59,11 @@ const shareSchema = new mongoose.Schema({
     type: Boolean,
     default: true
   },
+  // Switched off because the shared item went to Trash; restoring switches it back on.
+  pausedByTrash: {
+    type: Boolean,
+    default: false
+  },
 
   expiresAt: {
     type: Date,

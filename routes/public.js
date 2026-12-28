@@ -238,8 +238,8 @@ router.get('/:token/folder', async (req, res) => {
     }
 
     const [folders, files] = await Promise.all([
-      Folder.find({ parent: folderId }).select('name createdAt').sort({ name: 1 }),
-      File.find({ folder: folderId }).select('originalName name mimeType size fileType createdAt').sort({ createdAt: -1, _id: -1 })
+      Folder.find({ parent: folderId, trashedAt: null }).select('name createdAt').sort({ name: 1 }),
+      File.find({ folder: folderId, trashedAt: null }).select('originalName name mimeType size fileType createdAt').sort({ createdAt: -1, _id: -1 })
     ]);
 
     res.json({ folders, files });

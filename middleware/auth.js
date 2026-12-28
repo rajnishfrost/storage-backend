@@ -1,9 +1,26 @@
 const UserDetails = require('../models/UserDetails');
 
+// Lackoff super admins (lackoff.com/admin) manage every app, and so do accounts
+// whose Lackoff role gives 'storage.admin'. Lackoff returns isSuperAdmin and
+// permissions on /api/auth/me, which validateExternalToken puts on req.user.
+// They may have no Storage account, so give them a stand-in with full rights.
+const lackoffSuperAdmin = async (req) => {
+  if (!req.user?.isSuperAdmin && !req.user?.permissions?.includes('storage.admin')) return null;
+  // Plain object, never saved: the Storage role itself is not changed.
+  const details = await UserDetails.findOne({ externalUserId: req.user._id }).lean();
+  return { ...(details || { externalUserId: req.user._id, email: req.user.email, name: req.user.name }), roleName: 'super_admin' };
+};
+
 // Check if user is admin or super admin (works with external auth)
 // This middleware should be used AFTER validateExternalToken
 const isAdmin = async (req, res, next) => {
   try {
+    const lackoffAdmin = await lackoffSuperAdmin(req);
+    if (lackoffAdmin) {
+      req.userDetails = lackoffAdmin;
+      return next();
+    }
+
     // req.user contains { _id, name, email } from external API
     const userDetails = await UserDetails.findOne({
       externalUserId: req.user._id
@@ -30,6 +47,12 @@ const isAdmin = async (req, res, next) => {
 // This middleware should be used AFTER validateExternalToken
 const isSuperAdmin = async (req, res, next) => {
   try {
+    const lackoffAdmin = await lackoffSuperAdmin(req);
+    if (lackoffAdmin) {
+      req.userDetails = lackoffAdmin;
+      return next();
+    }
+
     // req.user contains { _id, name, email } from external API
     const userDetails = await UserDetails.findOne({
       externalUserId: req.user._id
@@ -56,6 +79,12 @@ const isSuperAdmin = async (req, res, next) => {
 // This middleware should be used AFTER validateExternalToken
 const hasModule = (moduleName) => async (req, res, next) => {
   try {
+    const lackoffAdmin = await lackoffSuperAdmin(req);
+    if (lackoffAdmin) {
+      req.userDetails = lackoffAdmin;
+      return next();
+    }
+
     const userDetails = await UserDetails.findOne({
       externalUserId: req.user._id
     }).populate('role');

@@ -75,7 +75,7 @@ router.get('/', validateExternalToken, async (req, res) => {
   try {
     const { folder, page = 1, limit = 100, fileType, sortBy, sortOrder } = req.query;
 
-    const query = { owner: req.user._id };
+    const query = { owner: req.user._id, trashedAt: null };
 
     // Always scope to the folder being viewed. A type filter narrows what is
     // shown at this level; it is not a library-wide search. Skipping the
@@ -181,7 +181,7 @@ async function ensureFolderChain(ownerId, rootPath, parentFolderId, segments) {
   }
 
   for (const name of segments) {
-    let folder = await Folder.findOne({ name, parent: parentId, owner: ownerId });
+    let folder = await Folder.findOne({ name, parent: parentId, owner: ownerId, trashedAt: null });
 
     if (!folder) {
       currentPath = path.join(currentPath, name);
@@ -437,8 +437,8 @@ async function collectFolderEntries(folderId, ownerId, prefix, entries, seen) {
   seen.add(String(folderId));
 
   const [files, subfolders] = await Promise.all([
-    File.find({ folder: folderId, owner: ownerId }).select('path originalName').lean(),
-    Folder.find({ parent: folderId, owner: ownerId }).select('name').lean()
+    File.find({ folder: folderId, owner: ownerId, trashedAt: null }).select('path originalName').lean(),
+    Folder.find({ parent: folderId, owner: ownerId, trashedAt: null }).select('name').lean()
   ]);
 
   for (const file of files) {
@@ -771,7 +771,34 @@ router.post('/bulk-copy', validateExternalToken, async (req, res) => {
   }
 });
 
-// Delete file
+// Rename file (display name only - the file on disk keeps its unique name)
+router.put('/:fileId/rename', validateExternalToken, async (req, res) => {
+  try {
+    const newName = (req.body.newName || '').trim();
+    if (!newName) {
+      return res.status(400).json({ error: 'New file name is required' });
+    }
+    if (/[\\/]/.test(newName)) {
+      return res.status(400).json({ error: 'File name cannot contain / or \\' });
+    }
+
+    const file = await File.findOneAndUpdate(
+      { _id: req.params.fileId, owner: req.user._id, trashedAt: null },
+      { originalName: newName },
+      { new: true }
+    );
+    if (!file) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+
+    res.json(file);
+  } catch (error) {
+    console.error('Rename file error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Delete file permanently (the Drive UI moves things to Trash via /api/trash instead)
 router.delete('/:fileId', validateExternalToken, async (req, res) => {
   try {
     const { fileId } = req.params;

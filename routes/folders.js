@@ -10,11 +10,12 @@ const validateExternalToken = require('../middleware/validateExternalToken');
 const { getUserRootPath } = require('../utils/storagePaths');
 const { removeThumbnail } = require('../utils/thumbnails');
 const { removeVideo360 } = require('../utils/videoVariants');
+const { rewriteTreePaths } = require('../utils/trash');
 
 // Get all folders for current user (all folders regardless of parent)
 router.get('/all', validateExternalToken, async (req, res) => {
   try {
-    const folders = await Folder.find({ owner: req.user._id }).sort({ name: 1 });
+    const folders = await Folder.find({ owner: req.user._id, trashedAt: null }).sort({ name: 1 });
     res.json(folders);
   } catch (error) {
     console.error('Get all folders error:', error);
@@ -27,7 +28,7 @@ router.get('/', validateExternalToken, async (req, res) => {
   try {
     const { parent, sortBy, sortOrder } = req.query;
 
-    const query = { owner: req.user._id };
+    const query = { owner: req.user._id, trashedAt: null };
 
     if (parent) {
       query.parent = parent;
@@ -98,7 +99,8 @@ router.post('/', validateExternalToken, async (req, res) => {
     const existingFolder = await Folder.findOne({
       name,
       parent: parent || null,
-      owner: req.user._id
+      owner: req.user._id,
+      trashedAt: null
     });
 
     if (existingFolder) {
@@ -224,6 +226,7 @@ router.put('/:folderId/rename', validateExternalToken, async (req, res) => {
       name: newName.trim(),
       parent: folder.parent,
       owner: req.user._id,
+      trashedAt: null,
       _id: { $ne: folderId } // Exclude current folder
     });
 
@@ -322,6 +325,10 @@ router.put('/bulk-move', validateExternalToken, async (req, res) => {
 
       // Move physical folder
       await fs.move(oldPath, newPath, { overwrite: false });
+
+      // Everything inside moved with it on disk - update their stored paths
+      // too, otherwise every file in the folder points at the old location.
+      await rewriteTreePaths(folder._id, req.user._id, oldPath, newPath);
 
       // Update database
       folder.path = newPath;
@@ -437,8 +444,8 @@ router.get('/shared/:folderId', validateExternalToken, async (req, res) => {
     }
 
     const [folders, files] = await Promise.all([
-      Folder.find({ parent: folderId }).select('name createdAt').sort({ name: 1 }),
-      File.find({ folder: folderId }).select('originalName name mimeType size fileType createdAt _id').sort({ createdAt: -1, _id: -1 })
+      Folder.find({ parent: folderId, trashedAt: null }).select('name createdAt').sort({ name: 1 }),
+      File.find({ folder: folderId, trashedAt: null }).select('originalName name mimeType size fileType createdAt _id').sort({ createdAt: -1, _id: -1 })
     ]);
 
     res.json({ folders, files });

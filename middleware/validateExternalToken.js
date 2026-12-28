@@ -25,7 +25,9 @@ const validateExternalToken = async (req, res, next) => {
     const response = await axios.get(`${EXTERNAL_AUTH_API}/api/auth/me`, {
       headers: {
         'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        // Lackoff answers 403 when the account's role does not include Storage.
+        'X-Lackoff-App': 'storage'
       }
     });
 
@@ -37,6 +39,9 @@ const validateExternalToken = async (req, res, next) => {
   } catch (error) {
     if (error.response?.status === 401) {
       return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+    if (error.response?.data?.code === 'APP_ACCESS_DENIED') {
+      return res.status(403).json({ error: 'This account cannot open Storage', code: 'APP_ACCESS_DENIED' });
     }
 
     console.error('Token validation error:', error.message);

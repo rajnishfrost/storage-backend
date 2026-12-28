@@ -109,13 +109,32 @@ const fileSchema = new mongoose.Schema({
       disk: Number,
       comment: String
     }
-  }
+  },
+  // ---- Trash ----
+  // Set on the item the user deleted AND on everything inside it, so every
+  // normal listing can simply filter on trashedAt: null.
+  trashedAt: {
+    type: Date,
+    default: null
+  },
+  // True only on the item the user actually deleted (what the Trash page lists).
+  trashRoot: {
+    type: Boolean,
+    default: false
+  },
+  // Where to put it back on restore (folder id; null = root).
+  restoreParent: {
+    type: mongoose.Schema.Types.ObjectId,
+    default: null
+  },
 }, {
   timestamps: true
 });
 
 // Index for faster queries
 fileSchema.index({ owner: 1, folder: 1 });
+fileSchema.index({ owner: 1, trashRoot: 1 });
+fileSchema.index({ trashRoot: 1, trashedAt: 1 });
 
 // Static method to determine file type
 fileSchema.statics.getFileType = function(mimeType) {
