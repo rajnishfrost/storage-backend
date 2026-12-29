@@ -3,6 +3,7 @@ const fs = require('fs-extra');
 const { execFile } = require('child_process');
 const sharp = require('sharp');
 const ffmpegPath = require('ffmpeg-static');
+const { isHeic, decodeHeic } = require('./heic');
 
 // Two derived sizes, both far cheaper than handing over the original.
 //
@@ -74,14 +75,15 @@ const decodeImage = (sourcePath) => runFfmpeg(['-i', sourcePath]);
 /**
  * Resize whatever sharp is given down to a cached thumbnail.
  */
-async function writeDerivative(input, outPath, size, quality) {
+async function writeDerivative(input, outPath, size, quality, raw) {
   await fs.ensureDir(path.dirname(outPath));
 
   // Write to a temp name first so a killed process can never leave a
   // half-written file behind that later reads treat as a valid cache hit.
   const tempPath = `${outPath}.${process.pid}.tmp`;
 
-  await sharp(input, { failOn: 'none' })
+  // `raw` = { width, height, channels } for already-decoded pixels (HEIC).
+  await sharp(input, raw ? { raw } : { failOn: 'none' })
     .rotate() // honour EXIF orientation, else phone photos come out sideways
     .resize(size, size, { fit: 'inside', withoutEnlargement: true })
     .jpeg({ quality, progressive: true })
@@ -122,6 +124,28 @@ async function generateDerivative(file, variant) {
   }
 
   if (file.fileType !== 'image') return null;
+
+  // iPhone HEIC: neither sharp nor this ffmpeg can read the full image (see
+  // utils/heic.js), so these go through libheif. ffmpeg below stays as a
+  // last resort, which at least gives a tile rather than an icon.
+  if (isHeic(file.path) || isHeic(file.originalName || '')) {
+    try {
+      const { width, height, pixels } = await decodeHeic(file.path);
+      const raw = { width, height, channels: 4 };
+      await writeDerivative(pixels, outPath, size, quality, raw);
+      // Decoding is the slow part (~2s), so build the other size from the
+      // same pixels now - opening the photo after seeing its tile is instant.
+      const otherPath = isPreview ? getThumbnailPath(file._id) : getPreviewPath(file._id);
+      if (!(await fs.pathExists(otherPath))) {
+        await writeDerivative(
+          pixels, otherPath, isPreview ? THUMB_SIZE : PREVIEW_SIZE, isPreview ? THUMB_QUALITY : PREVIEW_QUALITY, raw
+        ).catch(() => {});
+      }
+      return outPath;
+    } catch (heicError) {
+      console.error(`HEIC ${variant} failed for ${file._id}: ${heicError.message} - trying ffmpeg`);
+    }
+  }
 
   try {
     await writeDerivative(file.path, outPath, size, quality);
