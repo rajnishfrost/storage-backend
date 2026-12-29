@@ -1,4 +1,5 @@
 const axios = require('axios');
+const { verifyMediaKey, isMediaRoute } = require('../utils/mediaKey');
 
 const EXTERNAL_AUTH_API = process.env.EXTERNAL_AUTH_API || 'http://161.118.173.163:4000';
 
@@ -11,6 +12,16 @@ const validateExternalToken = async (req, res, next) => {
     // Extract token from Authorization header or query parameter
     const authHeader = req.headers.authorization;
     let token;
+
+    // Media key (see utils/mediaKey.js): checked locally, only on read-only
+    // image/video routes. Saves a Lackoff round trip per thumbnail and keeps
+    // media URLs the same across logins.
+    if (!authHeader && req.query.mk && isMediaRoute(req)) {
+      const user = verifyMediaKey(String(req.query.mk));
+      if (!user) return res.status(401).json({ error: 'Invalid or expired media key', code: 'MEDIA_KEY_INVALID' });
+      req.user = user;
+      return next();
+    }
 
     if (authHeader && authHeader.startsWith('Bearer ')) {
       token = authHeader.replace('Bearer ', '');

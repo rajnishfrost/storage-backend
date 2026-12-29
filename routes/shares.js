@@ -9,6 +9,25 @@ const fs = require('fs-extra');
 const path = require('path');
 const validateExternalToken = require('../middleware/validateExternalToken');
 const { streamFileWithRange } = require('../utils/streamFile');
+const { systemMediaRef } = require('../utils/systemMedia');
+const { playbackCopyReady, prepareShare } = require('../utils/mediaJobs');
+const { getVideo360Path } = require('../utils/videoVariants');
+const { mediaCacheControl } = require('../utils/mediaKey');
+
+// Play a video from its 360p H.264 copy when one exists (plays everywhere,
+// small enough for a home uplink). Otherwise ask for it to be made next and
+// stream the original meanwhile. Downloads never come through here.
+async function streamForPlayback(req, res, filePath, mimeType, stat) {
+  const ref = systemMediaRef(filePath, stat);
+  if (ref.fileType === 'video') {
+    if (await playbackCopyReady(ref)) {
+      res.setHeader('X-Playback-Copy', 'ready');
+      return streamFileWithRange(req, res, getVideo360Path(ref._id), 'video/mp4');
+    }
+    res.setHeader('X-Playback-Copy', 'pending');
+  }
+  return streamFileWithRange(req, res, filePath, mimeType);
+}
 const { hasModule } = require('../middleware/auth');
 
 const Role = require('../models/Role');
@@ -114,6 +133,8 @@ router.post('/private', async (req, res) => {
       });
     }
 
+    // Start its thumbnails / video copies now rather than at the next scan.
+    prepareShare(share);
     res.status(201).json(share);
   } catch (error) {
     console.error('Private share error:', error);
@@ -159,6 +180,8 @@ router.post('/public', async (req, res) => {
       publicToken
     });
 
+    // Start its thumbnails / video copies now rather than at the next scan.
+    prepareShare(share);
     res.status(201).json(share);
   } catch (error) {
     console.error('Public share error:', error);
@@ -403,7 +426,7 @@ router.get('/view/:shareId', async (req, res) => {
       filePath = share.itemPath;
       mimeType = getSystemMimeType(filePath);
       const stat = await fs.stat(filePath);
-      fileSize = stat.size;
+      return streamForPlayback(req, res, filePath, mimeType, stat);
     } else if (share.itemType === 'file') {
       const File = require('../models/File');
       const file = await File.findById(share.itemId);
@@ -536,6 +559,8 @@ router.post('/system/public', hasModule('ss-management'), async (req, res) => {
       publicToken
     });
 
+    // Start its thumbnails / video copies now rather than at the next scan.
+    prepareShare(share);
     res.status(201).json(share);
   } catch (error) {
     console.error('System public share error:', error);
@@ -598,6 +623,8 @@ router.post('/system/private', hasModule('ss-management'), async (req, res) => {
       });
     }
 
+    // Start its thumbnails / video copies now rather than at the next scan.
+    prepareShare(share);
     res.status(201).json(share);
   } catch (error) {
     console.error('System private share error:', error);
@@ -757,7 +784,7 @@ router.get('/:shareId/system/file', async (req, res) => {
     if (!stat.isFile()) return res.status(400).json({ error: 'Not a file' });
 
     if (req.query.download === '1') return res.download(filePath, path.basename(filePath));
-    await streamFileWithRange(req, res, filePath, getSystemMimeType(filePath));
+    await streamForPlayback(req, res, filePath, getSystemMimeType(filePath), stat);
   } catch (error) {
     console.error('Shared system file error:', error);
     res.status(500).json({ error: 'Server error' });
@@ -768,7 +795,6 @@ router.get('/:shareId/system/file', async (req, res) => {
 // Small JPEGs for the grid and the viewer, made once and kept on disk like the
 // ones for uploaded files. The cache key includes the file's size and change
 // time, so a replaced photo gets a new picture.
-const crypto = require('crypto');
 const { getOrCreateDerivative } = require('../utils/thumbnails');
 
 const systemDerivative = (variant) => async (req, res) => {
@@ -784,12 +810,13 @@ const systemDerivative = (variant) => async (req, res) => {
     const fileType = systemFileType(filePath);
     if (fileType !== 'image' && fileType !== 'video') return res.status(404).json({ error: 'No preview available' });
 
-    const id = crypto.createHash('sha1').update(`${filePath}|${stat.size}|${stat.mtimeMs}`).digest('hex');
-    const out = await getOrCreateDerivative({ _id: `${id}sys`, path: filePath, fileType }, variant);
+    const out = await getOrCreateDerivative({ ...systemMediaRef(filePath, stat), fileType }, variant);
     if (!out) return res.status(404).json({ error: 'No preview available' });
 
-    res.setHeader('Content-Type', 'image/jpeg');
-    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.setHeader('Content-Type', 'image/webp');
+    // The URL names the file by path, so a photo replaced under the same name
+    // could show its old picture until this expires: a week is the balance.
+    res.setHeader('Cache-Control', mediaCacheControl(req, 7 * 86400));
     res.sendFile(path.resolve(out));
   } catch (error) {
     console.error(`Shared system ${variant} error:`, error);

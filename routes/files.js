@@ -12,6 +12,8 @@ const { getUserRootPath, getUploadStagingPath } = require('../utils/storagePaths
 const { getOrCreateDerivative, removeThumbnail } = require('../utils/thumbnails');
 const { streamFileWithRange } = require('../utils/streamFile');
 const { getVideo360Path, removeVideo360 } = require('../utils/videoVariants');
+const { playbackCopyReady } = require('../utils/mediaJobs');
+const { mediaCacheControl } = require('../utils/mediaKey');
 const archiver = require('archiver');
 const { createManifest, consumeManifest } = require('../utils/archiveManifest');
 const { hasFileShareAccess } = require('../utils/shareAccess');
@@ -388,8 +390,8 @@ router.get('/thumbnail/:fileId', validateExternalToken, async (req, res) => {
     }
 
     // Content is immutable for a given file id, so let the browser keep it.
-    res.setHeader('Content-Type', 'image/jpeg');
-    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.setHeader('Content-Type', 'image/webp');
+    res.setHeader('Cache-Control', mediaCacheControl(req, 31536000));
 
     res.sendFile(path.resolve(thumbPath));
   } catch (error) {
@@ -419,8 +421,8 @@ router.get('/preview/:fileId', validateExternalToken, async (req, res) => {
       return res.status(404).json({ error: 'No preview available' });
     }
 
-    res.setHeader('Content-Type', 'image/jpeg');
-    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.setHeader('Content-Type', 'image/webp');
+    res.setHeader('Cache-Control', mediaCacheControl(req, 31536000));
 
     res.sendFile(path.resolve(previewPath));
   } catch (error) {
@@ -618,8 +620,12 @@ router.get('/view/:fileId', validateExternalToken, async (req, res) => {
       const path360 = getVideo360Path(file._id);
 
       if (await fs.pathExists(path360)) {
+        res.setHeader('X-Playback-Copy', 'ready');
         return streamFileWithRange(req, res, path360, 'video/mp4');
       }
+      // Not converted yet: make it next, play the original meanwhile.
+      playbackCopyReady({ _id: String(file._id), path: file.path, fileType: 'video', originalName: file.originalName });
+      res.setHeader('X-Playback-Copy', 'pending');
     }
 
     await streamFileWithRange(req, res, file.path, file.mimeType);

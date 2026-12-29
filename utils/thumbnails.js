@@ -27,13 +27,13 @@ const getCacheRoot = () => process.env.THUMBNAIL_PATH || './.thumbnails';
  */
 const getThumbnailPath = (fileId) => {
   const id = String(fileId);
-  return path.join(getCacheRoot(), id.slice(0, 2), `${id}.jpg`);
+  return path.join(getCacheRoot(), id.slice(0, 2), `${id}.webp`);
 };
 
 // Kept under a name that cannot collide with a two-hex-character shard.
 const getPreviewPath = (fileId) => {
   const id = String(fileId);
-  return path.join(getCacheRoot(), '_preview', id.slice(0, 2), `${id}.jpg`);
+  return path.join(getCacheRoot(), '_preview', id.slice(0, 2), `${id}.webp`);
 };
 
 /**
@@ -41,9 +41,11 @@ const getPreviewPath = (fileId) => {
  */
 function runFfmpeg(extraArgs) {
   return new Promise((resolve, reject) => {
+    // `nice`: a video frame grab decodes 4K HEVC; at lower priority it never
+    // makes the rest of the server (or the laptop) stutter.
     execFile(
-      ffmpegPath,
-      [...extraArgs, '-frames:v', '1', '-an', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
+      'nice',
+      ['-n', '10', ffmpegPath, ...extraArgs, '-frames:v', '1', '-an', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1'],
       { timeout: FFMPEG_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' },
       (error, stdout) => {
         if (error) return reject(error);
@@ -86,7 +88,9 @@ async function writeDerivative(input, outPath, size, quality, raw) {
   await sharp(input, raw ? { raw } : { failOn: 'none' })
     .rotate() // honour EXIF orientation, else phone photos come out sideways
     .resize(size, size, { fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality, progressive: true })
+    // WebP: ~30% smaller than JPEG at the same look, and every current
+    // browser shows it. Less to send over the home uplink per tile.
+    .webp({ quality, effort: 4 })
     .toFile(tempPath);
 
   await fs.move(tempPath, outPath, { overwrite: true });
@@ -209,13 +213,19 @@ function getOrCreateDerivative(file, variant = 'thumb') {
 
 const getOrCreateThumbnail = (file) => getOrCreateDerivative(file, 'thumb');
 
+/** True when no thumbnail/preview is being made for anyone - background work waits for this. */
+const isIdle = () => active === 0 && queue.length === 0;
+
 /**
  * Drop a cached thumbnail, e.g. when its file is deleted.
  */
 const removeThumbnail = (fileId) =>
   Promise.all([
     fs.remove(getThumbnailPath(fileId)).catch(() => {}),
-    fs.remove(getPreviewPath(fileId)).catch(() => {})
+    fs.remove(getPreviewPath(fileId)).catch(() => {}),
+    // Older JPEG copies from before the switch to WebP
+    fs.remove(getThumbnailPath(fileId).replace(/\.webp$/, '.jpg')).catch(() => {}),
+    fs.remove(getPreviewPath(fileId).replace(/\.webp$/, '.jpg')).catch(() => {})
   ]);
 
 module.exports = {
@@ -225,6 +235,7 @@ module.exports = {
   getOrCreateThumbnail,
   getOrCreateDerivative,
   removeThumbnail,
+  isIdle,
   THUMB_SIZE,
   THUMB_QUALITY,
   PREVIEW_SIZE,

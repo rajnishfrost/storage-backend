@@ -46,6 +46,11 @@ const corsOptions = {
 
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(cors(corsOptions));
+
+// gzip JSON (folder listings of thousands of files shrink ~80% over the home
+// uplink). Images, videos and other already-compressed types are skipped by
+// compression's own filter, and so are byte-range (video) responses.
+app.use(require('compression')({ threshold: 1024 }));
 app.use(express.json({ limit: '50mb' })); // Increase JSON body limit
 app.use(express.urlencoded({ extended: true, limit: '50mb' })); // Increase URL-encoded body limit
 
@@ -61,6 +66,12 @@ app.use('/api/shares', shareRoutes);
 app.use('/api/public', publicRoutes);
 app.use('/api/trash', trashRoutes);
 
+// A week-long key for image/video URLs (utils/mediaKey.js).
+app.get('/api/media-key', require('./middleware/validateExternalToken'), (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json(require('./utils/mediaKey').issueMediaKey(req.user));
+});
+
 // Health check
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', message: 'Cloud Storage API is running' });
@@ -74,6 +85,10 @@ const initializeApp = async () => {
     // Connect to MongoDB
     await mongoose.connect(process.env.MONGODB_URI);
     console.log('MongoDB connected successfully');
+
+    // Thumbnails ahead of time + video playback copies, in the background.
+    // Set MEDIA_JOBS=off to disable (e.g. on a second dev copy).
+    require('./utils/mediaJobs').startMediaJobs();
 
     // Create default roles if they don't exist
     const Role = require('./models/Role');

@@ -72,7 +72,9 @@ async function generateVideo360(file) {
 
   try {
     await new Promise((resolve, reject) => {
-      execFile(ffmpegPath, args, { timeout: TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (error, _out, stderr) => {
+      // Lowest CPU priority: converting runs for days in the background and
+      // must never slow the site or the laptop down.
+      execFile('nice', ['-n', '19', ffmpegPath, ...args], { timeout: TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (error, _out, stderr) => {
         if (error) return reject(new Error(stderr?.toString().trim().split('\n').pop() || error.message));
         resolve();
       });
