@@ -412,6 +412,11 @@ router.post('/bulk-copy', validateExternalToken, async (req, res) => {
 router.get('/shared/:folderId', validateExternalToken, async (req, res) => {
   try {
     const { folderId } = req.params;
+    const { isValidObjectId } = require('mongoose');
+    // A hand-edited link: answer "no access" rather than a server error.
+    if (!isValidObjectId(folderId) || (req.query.share && !isValidObjectId(String(req.query.share)))) {
+      return res.status(404).json({ error: 'Folder not found', code: 'NO_ACCESS' });
+    }
 
     // Check if user has share access to this folder (or any parent)
     const folder = await Folder.findById(folderId);
@@ -419,13 +424,21 @@ router.get('/shared/:folderId', validateExternalToken, async (req, res) => {
       return res.status(404).json({ error: 'Folder not found' });
     }
 
-    // Check direct share on this folder or any ancestor
+    // Find the share that covers this folder: on the folder itself or any
+    // folder above it. `?share=<id>` (from a copied link) must be that share.
+    // On the way up, remember the folders so the breadcrumb can be returned.
+    const wantShare = req.query.share ? String(req.query.share) : null;
     let currentId = folderId;
     let hasAccess = false;
+    const chain = []; // this folder first, then its parents
 
     while (currentId) {
+      const node = String(currentId) === String(folderId) ? folder : await Folder.findById(currentId).select('name parent');
+      if (!node) break;
+      chain.push({ _id: node._id, name: node.name });
       const share = await Share.findOne({
         itemId: currentId, itemType: 'folder', isActive: true,
+        ...(wantShare ? { _id: wantShare } : {}),
         $or: [
           { 'sharedWith.email': req.user.email },
           { 'sharedWith.userId': req.user._id }
@@ -435,12 +448,11 @@ router.get('/shared/:folderId', validateExternalToken, async (req, res) => {
         hasAccess = true;
         break;
       }
-      const parentFolder = await Folder.findById(currentId);
-      currentId = parentFolder?.parent || null;
+      currentId = node.parent || null;
     }
 
     if (!hasAccess) {
-      return res.status(403).json({ error: 'Access denied' });
+      return res.status(403).json({ error: 'You do not have access to this folder', code: 'NO_ACCESS' });
     }
 
     const [folders, files] = await Promise.all([
@@ -448,7 +460,8 @@ router.get('/shared/:folderId', validateExternalToken, async (req, res) => {
       File.find({ folder: folderId, trashedAt: null }).select('originalName name mimeType size fileType createdAt _id').sort({ createdAt: -1, _id: -1 })
     ]);
 
-    res.json({ folders, files });
+    // path: shared folder first, down to this one - for the breadcrumb.
+    res.json({ folders, files, path: chain.reverse() });
   } catch (error) {
     console.error('Shared folder browse error:', error);
     res.status(500).json({ error: 'Server error' });

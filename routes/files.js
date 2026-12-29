@@ -367,6 +367,25 @@ async function findAccessibleFile(fileId, user) {
   return (await hasFileShareAccess(file, user)) ? file : null;
 }
 
+// One of your own files, by id - for a copied link like /drive/my-drive?file=<id>
+// when the file is not on the page already loaded. Owner only: shared files are
+// opened through Shared with me, which checks the share.
+router.get('/info/:fileId', validateExternalToken, async (req, res) => {
+  try {
+    if (!require('mongoose').isValidObjectId(req.params.fileId)) {
+      return res.status(404).json({ error: 'File not found', code: 'NO_ACCESS' });
+    }
+    const file = await File.findOne({ _id: req.params.fileId, owner: req.user._id, trashedAt: null })
+      .select('originalName name mimeType size fileType folder createdAt updatedAt metadata')
+      .lean();
+    if (!file) return res.status(404).json({ error: 'File not found', code: 'NO_ACCESS' });
+    res.json(file);
+  } catch (error) {
+    console.error('File info error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
 // Thumbnail - a small, heavily compressed preview.
 //
 // The grid used to point <img> at the original file, so opening a folder of

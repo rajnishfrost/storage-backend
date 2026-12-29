@@ -674,6 +674,8 @@ const systemFileType = (name) => {
 
 // The active system share this user may open (a recipient or the sharer).
 const findSystemShare = async (req, types = ['system-folder', 'system-file']) => {
+  // A hand-edited link with a malformed id is simply "not found".
+  if (!require('mongoose').isValidObjectId(req.params.shareId)) return null;
   const userEmail = req.user.email?.toLowerCase();
   const userId = req.user._id;
   const share = await Share.findOne({
