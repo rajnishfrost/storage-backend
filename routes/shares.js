@@ -341,7 +341,11 @@ router.delete('/:shareId', async (req, res) => {
       return res.status(404).json({ error: 'Share not found' });
     }
 
-    await Share.findByIdAndDelete(share._id);
+    // Switched off, not deleted: the admin panel keeps the record of who had access.
+    share.isActive = false;
+    share.revokedAt = new Date();
+    share.revokedByEmail = req.user.email || '';
+    await share.save();
     res.json({ message: 'Share deleted successfully' });
   } catch (error) {
     console.error('Delete share error:', error);
@@ -372,7 +376,10 @@ router.patch('/:shareId/remove-user', async (req, res) => {
 
     // If no users left, delete the share
     if (share.sharedWith.length === 0) {
-      await Share.findByIdAndDelete(share._id);
+      share.isActive = false;
+      share.revokedAt = new Date();
+      share.revokedByEmail = req.user.email || '';
+      await share.save();
       return res.json({ message: 'Share deleted (no users remaining)' });
     }
 

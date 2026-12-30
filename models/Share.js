@@ -65,6 +65,11 @@ const shareSchema = new mongoose.Schema({
     default: false
   },
 
+  // Access taken away from the admin panel. The share is kept (inactive) so
+  // the admin can still see who had what, and restore it if needed.
+  revokedAt: { type: Date, default: null },
+  revokedByEmail: { type: String, default: '' },
+
   expiresAt: {
     type: Date,
     default: null

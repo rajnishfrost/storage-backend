@@ -9,13 +9,20 @@
 //     conversion at a time, at the lowest CPU priority. A video someone tries
 //     to play jumps the queue.
 //
+// None of it runs while someone is using the app (utils/activity.js): the
+// laptop is old and a conversion would make pages hang. Work starts after a
+// couple of quiet minutes, and a conversion in progress is paused the moment
+// a request comes in and picks up where it was once things are quiet again.
+// Thumbnails someone is looking at right now are still made on request.
+//
 // Nothing here is saved between restarts: a rescan just skips what exists.
 const fs = require('fs-extra');
 const path = require('path');
 const Share = require('../models/Share');
 const File = require('../models/File');
 const { getOrCreateDerivative, getThumbnailPath, getPreviewPath, isIdle } = require('./thumbnails');
-const { hasVideo360, generateVideo360 } = require('./videoVariants');
+const { hasVideo360, generateVideo360, pauseConversion, resumeConversion } = require('./videoVariants');
+const { isQuiet, waitForQuiet } = require('./activity');
 const { mediaKind, systemMediaRef } = require('./systemMedia');
 const { isHeic } = require('./heic');
 
@@ -123,8 +130,8 @@ async function thumbLoop() {
       if (!f) break;
       status.thumbsPending = thumbPriority.length + thumbBacklog.length;
       if (!(await needsWork(f))) continue;
-      // People first: wait until no one is waiting on a thumbnail.
-      while (!isIdle()) await sleep(IDLE_POLL_MS);
+      // People first: nobody using the app, and nobody waiting on a thumbnail.
+      while (!isQuiet() || !isIdle()) await sleep(isQuiet() ? IDLE_POLL_MS : 5000);
       try {
         if (await needsThumb(f)) {
           const ok = await getOrCreateDerivative(f, 'thumb');
@@ -192,6 +199,7 @@ async function pumpVideos() {
       tierOf.delete(ref._id);
       status.videoQueue = queueLength();
       if (await hasVideo360(ref._id)) continue;
+      await waitForQuiet();
       status.videosConverting = path.basename(ref.originalName || ref.path);
       const started = Date.now();
       const out = await generateVideo360(ref);
@@ -284,6 +292,8 @@ async function scan() {
   if (status.scanning) return;
   status.scanning = true;
   try {
+    // Walking every shared folder reads the whole disk: not while it is in use.
+    await waitForQuiet();
     const media = await collectMedia();
     status.files = media.length;
     status.lastScanAt = new Date();
@@ -314,8 +324,15 @@ function startMediaJobs() {
     scan();
     setInterval(scan, RESCAN_MS).unref();
   }, START_DELAY_MS).unref();
+  // Pause a running conversion as soon as someone uses the app; resume it
+  // once it has been quiet for a while.
+  setInterval(() => {
+    if (!isQuiet()) {
+      if (pauseConversion()) console.log('[media] someone is using the app - video conversion paused');
+    } else if (resumeConversion()) console.log('[media] app quiet - video conversion resumed');
+  }, 1000).unref();
 }
 
-const mediaStatus = () => ({ ...status });
+const mediaStatus = () => ({ ...status, paused: !isQuiet() });
 
 module.exports = { startMediaJobs, playbackCopyReady, prepareShare, mediaStatus };

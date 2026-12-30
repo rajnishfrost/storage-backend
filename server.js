@@ -54,12 +54,16 @@ app.use(require('compression')({ threshold: 1024 }));
 app.use(express.json({ limit: '50mb' })); // Increase JSON body limit
 app.use(express.urlencoded({ extended: true, limit: '50mb' })); // Increase URL-encoded body limit
 
+// Background media work waits while anyone is using the app (utils/activity.js).
+app.use('/api', require('./utils/activity').trackActivity);
+
 // Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/roles', roleRoutes);
 app.use('/api/files', fileRoutes);
 app.use('/api/folders', folderRoutes);
+app.use('/api/admin/shares', require('./routes/adminShares'));
 app.use('/api/admin', adminRoutes);
 app.use('/api/system-storage', systemStorageRoutes);
 app.use('/api/shares', shareRoutes);

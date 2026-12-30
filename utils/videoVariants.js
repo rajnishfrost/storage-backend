@@ -14,8 +14,38 @@ const CRF = 30;
 const AUDIO_BITRATE = '64k';
 
 // Generous: a 4K HEVC source encodes at roughly a tenth of real time on this
-// hardware, so a long clip legitimately takes many minutes.
+// hardware, so a long clip legitimately takes many minutes. Counted only while
+// the conversion is actually running, not while it is paused.
 const TIMEOUT_MS = 60 * 60 * 1000;
+
+// Two threads, not all four cores: even when it runs, the laptop stays usable.
+const THREADS = 2;
+
+// The conversion running now, so it can be paused (SIGSTOP) the moment
+// someone uses the app and resumed (SIGCONT) when they leave.
+let current = null; // { child, paused }
+
+function pauseConversion() {
+  if (!current || current.paused) return false;
+  try {
+    process.kill(current.child.pid, 'SIGSTOP');
+    current.paused = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resumeConversion() {
+  if (!current || !current.paused) return false;
+  try {
+    process.kill(current.child.pid, 'SIGCONT');
+    current.paused = false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const getCacheRoot = () => process.env.THUMBNAIL_PATH || './.thumbnails';
 
@@ -59,6 +89,7 @@ async function generateVideo360(file) {
     '-profile:v', 'high',
     '-level', '4.0',
     '-preset', 'veryfast',
+    '-threads', String(THREADS),
     '-crf', String(CRF),
     '-c:a', 'aac',
     '-b:a', AUDIO_BITRATE,
@@ -73,11 +104,24 @@ async function generateVideo360(file) {
   try {
     await new Promise((resolve, reject) => {
       // Lowest CPU priority: converting runs for days in the background and
-      // must never slow the site or the laptop down.
-      execFile('nice', ['-n', '19', ffmpegPath, ...args], { timeout: TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (error, _out, stderr) => {
+      // must never slow the site or the laptop down. `nice` execs ffmpeg, so
+      // the child's pid is ffmpeg's own and SIGSTOP/SIGCONT reach it.
+      const child = execFile('nice', ['-n', '19', ffmpegPath, ...args], { maxBuffer: 4 * 1024 * 1024 }, (error, _out, stderr) => {
+        clearInterval(clock);
+        if (current?.child === child) current = null;
         if (error) return reject(new Error(stderr?.toString().trim().split('\n').pop() || error.message));
         resolve();
       });
+      current = { child, paused: false };
+      let ranMs = 0;
+      const clock = setInterval(() => {
+        if (current?.child === child && !current.paused) ranMs += 10000;
+        if (ranMs > TIMEOUT_MS) {
+          if (current?.paused) resumeConversion();
+          child.kill('SIGKILL');
+        }
+      }, 10000);
+      clock.unref();
     });
 
     const { size } = await fs.stat(tempPath);
@@ -95,4 +139,4 @@ async function generateVideo360(file) {
 
 const removeVideo360 = (fileId) => fs.remove(getVideo360Path(fileId)).catch(() => {});
 
-module.exports = { getVideo360Path, hasVideo360, generateVideo360, removeVideo360, HEIGHT };
+module.exports = { getVideo360Path, hasVideo360, generateVideo360, removeVideo360, pauseConversion, resumeConversion, HEIGHT };

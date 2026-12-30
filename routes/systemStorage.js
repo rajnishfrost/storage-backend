@@ -231,6 +231,33 @@ router.get('/view', async (req, res) => {
   }
 });
 
+// Small WebP thumbnail (400px) or preview (1920px) of a photo/video, instead
+// of sending the full original to a grid tile. Same cache as Shared with me
+// (keyed by path + size + mtime), so pictures already made are reused.
+const { getOrCreateDerivative } = require('../utils/thumbnails');
+const { systemMediaRef, mediaKind } = require('../utils/systemMedia');
+const systemDerivative = (variant) => async (req, res) => {
+  try {
+    if (!req.query.path) return res.status(400).json({ error: 'Path is required' });
+    const filePath = path.resolve(String(req.query.path));
+    const stat = await fs.stat(filePath).catch(() => null);
+    if (!stat || !stat.isFile()) return res.status(404).json({ error: 'No preview available' });
+    const fileType = mediaKind(filePath);
+    if (!fileType) return res.status(404).json({ error: 'No preview available' });
+    const out = await getOrCreateDerivative({ ...systemMediaRef(filePath, stat), fileType }, variant);
+    if (!out) return res.status(404).json({ error: 'No preview available' });
+    res.setHeader('Content-Type', 'image/webp');
+    // The URL carries the admin's token: browser cache only, never a shared cache.
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.sendFile(path.resolve(out));
+  } catch (error) {
+    console.error(`System storage ${variant} error:`, error);
+    res.status(500).json({ error: 'Server error' });
+  }
+};
+router.get('/thumb', systemDerivative('thumb'));
+router.get('/preview', systemDerivative('preview'));
+
 // Download file
 router.get('/download', async (req, res) => {
   try {
