@@ -19,3 +19,6 @@ uploads/
 .env.mac
 .env.production
 .env.bak-before-appenv
+
+# chunked uploads in progress
+.upload-chunks/

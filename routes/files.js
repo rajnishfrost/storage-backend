@@ -352,6 +352,197 @@ router.post('/upload', validateExternalToken, upload.array('files', 10), handleM
   }
 });
 
+// ---------------------------------------------------------------------------
+// Chunked uploads
+//
+// One big multipart POST fails on phones: a flaky mobile connection drops a
+// long request and the whole file starts over, and a proxy in front of the API
+// can refuse a large body outright (413) before it ever reaches this server.
+// So the client sends the file in slices:
+//
+//   PUT  /upload/chunk?uploadId&offset&size   raw bytes, appended in order
+//   POST /upload/complete                     move into place + create record
+//   GET  /upload/status/:uploadId             poll a slow completion
+//   DELETE /upload/:uploadId                  stop: drop what was received
+//
+// Slices are collected on the local disk (not the storage path, which may be a
+// slow network mount) and moved to the user's folder once, at the end.
+// ---------------------------------------------------------------------------
+const CHUNK_DIR = path.join(__dirname, '..', '.upload-chunks');
+const MAX_CHUNKED_FILE = 20 * 1024 ** 3; // 20 GB
+const PART_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const completions = new Map(); // `${userId}:${uploadId}` -> { state, file, skipped, error }
+
+const validUploadId = (id) => typeof id === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(id);
+const partPath = (userId, uploadId) => path.join(CHUNK_DIR, `${userId}-${uploadId}.part`);
+const partSize = async (p) => {
+  try {
+    return (await fs.stat(p)).size;
+  } catch {
+    return 0;
+  }
+};
+
+// Throw away slices of uploads that were abandoned (tab closed, phone died).
+setInterval(async () => {
+  try {
+    for (const name of await fs.readdir(CHUNK_DIR)) {
+      const p = path.join(CHUNK_DIR, name);
+      const { mtimeMs } = await fs.stat(p);
+      if (Date.now() - mtimeMs > PART_MAX_AGE_MS) await fs.remove(p);
+    }
+  } catch {
+    /* folder not created yet */
+  }
+}, 60 * 60 * 1000).unref();
+
+router.put(
+  '/upload/chunk',
+  validateExternalToken,
+  express.raw({ type: () => true, limit: '64mb' }),
+  async (req, res) => {
+    try {
+      const { uploadId } = req.query;
+      const offset = Number(req.query.offset);
+      const size = Number(req.query.size);
+      const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+
+      if (!validUploadId(uploadId) || !Number.isSafeInteger(offset) || !Number.isSafeInteger(size) || offset < 0 || size < 0) {
+        return res.status(400).json({ error: 'Bad upload request' });
+      }
+      if (size > MAX_CHUNKED_FILE) {
+        return res.status(400).json({ error: 'File is too large. Maximum size is 20 GB per file.' });
+      }
+      if (offset + body.length > size) {
+        return res.status(400).json({ error: 'Chunk goes past the end of the file' });
+      }
+
+      const userId = String(req.user._id);
+      if (offset === 0) {
+        const userDetails = await UserDetails.findOne({ externalUserId: userId });
+        if (!userDetails) return res.status(404).json({ error: 'User details not found' });
+        if (!userDetails.hasSpace(size)) return res.status(400).json({ error: 'Not enough storage space' });
+      }
+
+      await fs.ensureDir(CHUNK_DIR);
+      const p = partPath(userId, uploadId);
+      const have = await partSize(p);
+
+      // A retry of a slice that already arrived (its answer was lost): fine.
+      if (have >= offset + body.length && have > offset) return res.json({ received: have });
+      // A gap: tell the client where to carry on from.
+      if (have !== offset) return res.status(409).json({ error: 'Out of order', received: have });
+
+      await fs.appendFile(p, body);
+      res.json({ received: offset + body.length });
+    } catch (error) {
+      console.error('Chunk upload error:', error);
+      res.status(500).json({ error: 'Server error during upload' });
+    }
+  }
+);
+
+async function finishChunkedUpload(user, { uploadId, name, size, type, relativePath, folderId }) {
+  const userId = String(user._id);
+  const p = partPath(userId, uploadId);
+
+  const have = await partSize(p);
+  if (size === 0 && have === 0) await fs.ensureFile(p);
+  if (have !== size) {
+    throw Object.assign(new Error(`Upload incomplete: received ${have} of ${size} bytes`), { statusCode: 409, received: have });
+  }
+
+  const userDetails = await UserDetails.findOne({ externalUserId: userId });
+  if (!userDetails) throw Object.assign(new Error('User details not found'), { statusCode: 404 });
+  if (!userDetails.hasSpace(size)) {
+    await fs.remove(p).catch(() => {});
+    throw Object.assign(new Error('Not enough storage space'), { statusCode: 400 });
+  }
+
+  const originalName = path.basename(String(name || '').replace(/[\\/]+/g, '/')).trim() || 'file';
+  const rootPath = getUserRootPath(userDetails, userId);
+  const segments = parseRelativePaths(JSON.stringify([relativePath || originalName]), 1)[0] || [];
+  const { folderId: targetFolderId, dirPath } = await ensureFolderChain(userId, rootPath, folderId || null, segments);
+
+  const existing = await File.findOne({ originalName, folder: targetFolderId, owner: userId });
+  if (existing) {
+    await fs.remove(p).catch(() => {});
+    return { skipped: originalName };
+  }
+
+  const filename = `${Date.now()}-${Math.round(Math.random() * 1e9)}-${originalName}`;
+  const finalPath = path.join(dirPath, filename);
+  await fs.move(p, finalPath, { overwrite: false }); // a copy when the storage path is another disk
+
+  const mimeType = resolveMimeType({ mimetype: type, originalname: originalName });
+  const metadata = await extractMetadata(finalPath, mimeType);
+  const file = await File.create({
+    name: filename,
+    originalName,
+    mimeType,
+    size,
+    path: finalPath,
+    owner: userId,
+    folder: targetFolderId,
+    fileType: File.getFileType(mimeType),
+    metadata
+  });
+
+  await UserDetails.findOneAndUpdate({ externalUserId: userId }, { $inc: { usedStorage: size } });
+  return { file };
+}
+
+const completionReply = (res, entry) => {
+  if (entry.state === 'working') return res.status(202).json({ state: 'working' });
+  if (entry.state === 'error') {
+    return res.status(entry.statusCode || 500).json({ state: 'error', error: entry.error, received: entry.received });
+  }
+  return res.status(201).json({ state: 'done', file: entry.file, skipped: entry.skipped ? [entry.skipped] : [] });
+};
+
+router.post('/upload/complete', validateExternalToken, async (req, res) => {
+  const { uploadId } = req.body || {};
+  const size = Number(req.body?.size);
+  if (!validUploadId(uploadId) || !Number.isSafeInteger(size) || size < 0) {
+    return res.status(400).json({ error: 'Bad upload request' });
+  }
+
+  const key = `${req.user._id}:${uploadId}`;
+  let entry = completions.get(key);
+
+  if (!entry || entry.state === 'error') {
+    entry = { state: 'working' };
+    completions.set(key, entry);
+    entry.promise = finishChunkedUpload(req.user, { ...req.body, size })
+      .then((r) => Object.assign(entry, { state: 'done', ...r }))
+      .catch((error) => {
+        if (!error.statusCode) console.error('Upload complete error:', error);
+        Object.assign(entry, { state: 'error', error: error.message || 'Server error during upload', statusCode: error.statusCode, received: error.received });
+      })
+      .finally(() => setTimeout(() => completions.delete(key), 30 * 60 * 1000).unref());
+  }
+
+  // Moving a big file onto a slow disk can outlast a proxy's timeout: answer
+  // "still working" after a while and let the client poll /upload/status.
+  await Promise.race([entry.promise, new Promise((r) => setTimeout(r, 20000))]);
+  completionReply(res, entry);
+});
+
+router.get('/upload/status/:uploadId', validateExternalToken, (req, res) => {
+  const entry = completions.get(`${req.user._id}:${req.params.uploadId}`);
+  if (!entry) return res.status(404).json({ state: 'unknown', error: 'Upload not found' });
+  completionReply(res, entry);
+});
+
+router.delete('/upload/:uploadId', validateExternalToken, async (req, res) => {
+  const { uploadId } = req.params;
+  if (!validUploadId(uploadId)) return res.status(400).json({ error: 'Bad upload request' });
+  const entry = completions.get(`${req.user._id}:${uploadId}`);
+  if (entry?.state === 'working') return res.status(409).json({ error: 'Upload is already being saved' });
+  await fs.remove(partPath(String(req.user._id), uploadId)).catch(() => {});
+  res.json({ ok: true });
+});
+
 /**
  * The file, if this user owns it or somebody shared it with them. Otherwise null.
  */
